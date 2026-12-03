@@ -22,23 +22,21 @@ class AdbGadgetIdTests(unittest.TestCase):
         self.ids = self.work / 'ids'
         self.cmdline = self.work / 'cmdline'
         self.serial_file = self.work / 'serial'
-        self.hostname = self.work / 'hostname'
         self.compatible.write_bytes(b'oneplus,caihong\0qcom,sm8650\0')
         self.ids.write_text('oneplus,caihong 0x22d9 0x2769\n')
         self.cmdline.write_text(
             'console=tty0 oplusboot.serialno=8eab51c8 '
             'androidboot.serialno=ffffffff\n')
-        self.serial_file.write_text('file-serial\n')
-        self.hostname.write_text('hostname-serial\n')
 
     def run_ids(self, **extra):
         environment = dict(
             os.environ,
             CAIHONG_ADB_USB_IDS_FILE=str(self.ids),
             CAIHONG_ADB_COMPATIBLE_FILE=str(self.compatible),
-            CAIHONG_ADB_SERIAL_FILE=str(self.serial_file),
-            CAIHONG_ADB_CMDLINE_FILE=str(self.cmdline),
-            CAIHONG_ADB_HOSTNAME_FILE=str(self.hostname),
+            CAIHONG_ADBD_SERIAL_FILE=str(self.serial_file),
+            CAIHONG_ADBD_CMDLINE_FILE=str(self.cmdline),
+            CAIHONG_ADBD_SERIAL_HELPER=str(
+                PROJECT / 'rootfs/archlinuxarm/usr/local/libexec/caihong-adbd-serial'),
         )
         environment.update(extra)
         return subprocess.run(
@@ -80,6 +78,7 @@ class AdbGadgetIdTests(unittest.TestCase):
         self.assertIn('set both', result.stderr)
 
     def test_serial_falls_back_to_board_file(self):
+        self.serial_file.write_text('file-serial\n')
         self.cmdline.write_text('console=tty0\n')
         result = self.run_ids()
         self.assertEqual(result.returncode, 0, result.stderr)

@@ -10,9 +10,7 @@ usb_vendor_id=${CAIHONG_ADB_USB_VID:-}
 usb_product_id=${CAIHONG_ADB_USB_PID:-}
 usb_ids_file=${CAIHONG_ADB_USB_IDS_FILE:-/etc/caihong-adbd-usb-ids}
 compatible_file=${CAIHONG_ADB_COMPATIBLE_FILE:-/proc/device-tree/compatible}
-serial_file=${CAIHONG_ADB_SERIAL_FILE:-/etc/caihong-adbd-serial}
-cmdline_file=${CAIHONG_ADB_CMDLINE_FILE:-/proc/cmdline}
-hostname_file=${CAIHONG_ADB_HOSTNAME_FILE:-/proc/sys/kernel/hostname}
+serial_helper=${CAIHONG_ADBD_SERIAL_HELPER:-/usr/local/libexec/caihong-adbd-serial}
 configfs=/sys/kernel/config
 gadget_dir=$configfs/usb_gadget/caihong
 function_dir=$gadget_dir/functions/$function_name
@@ -28,23 +26,10 @@ adbd_gid=$(id -g "$adbd_user")
 
 detect_serial()
 {
-	serial=
-	if [[ -r $cmdline_file ]]; then
-		local cmdline
-		cmdline=$(<"$cmdline_file")
-		for serial_key in oplusboot.serialno androidboot.serialno; do
-			if [[ $cmdline =~ (^|[[:space:]])${serial_key}=([^[:space:]]+) ]]; then
-				serial=${BASH_REMATCH[2]}
-				break
-			fi
-		done
-	fi
-	if [[ -z $serial && -r $serial_file ]]; then
-		serial=$(head -n 1 "$serial_file")
-	fi
-	if [[ -z $serial && -r $hostname_file ]]; then
-		serial=$(<"$hostname_file")
-	fi
+	serial=$("$serial_helper") || {
+		echo "failed to resolve the ADB serial" >&2
+		return 1
+	}
 	[[ $serial =~ ^[[:graph:]]{1,64}$ ]] || {
 		echo "invalid ADB serial number: $serial" >&2
 		return 1
