@@ -6,6 +6,9 @@
 mainline Linux 内核和 Android boot 镜像。目前属于该设备的开发版本，安装前请先
 阅读下方设备状态表。
 
+内核源码位于 [Osilvfe/linux](https://github.com/Osilvfe/linux)，设备工作使用
+`caihong-v7.3` 分支构建。
+
 boot 镜像采用 Android boot image v2 格式，仅包含 Linux `Image` 和 Caihong
 设备树，不含 ramdisk。双系统镜像直接挂载 GPT 分区名为 `linux` 的分区：
 
@@ -30,6 +33,7 @@ root=PARTLABEL=linux rootfstype=ext4 rootwait rw
 | 音频 | 正常 | 麦克风和立体声扬声器可用；音量低于原厂 Android，未包含 Dolby 和完整原厂调音。 |
 | USB 与外接显示 | 正常 | USB host/device 控制器和 DP Alt Mode 可用。 |
 | CPU 与休眠 | 正常 | CPU 调频以及 `s2idle` 和深度休眠恢复可用；唤醒后网络重连可能较慢。默认关闭 3.3024 GHz boost。 |
+| Gunyah 虚拟化 | 基本正常 | `/dev/gunyah`、资源管理器消息、VM 生命周期、vCPU、LEND／通用客户机内存、CMA 内存和带 SWIOTLB 的 crosvm 客户机可用；轻量客户机并发和 virtio-blk 已完成验证。当前原厂固件未实现按需分页和动态设备直通；crosvm 网络／GPU 端到端使用和签名 QTVM 仍未验证。 |
 | 电池与快充 | 基本正常 | 电量显示以及已测试的 PPS/VOOC 快充可用。VOOC 会按温度限制电流，进入快充时可能记录瞬时重试/故障消息；仍需持续监控。其他充电协议暂未适配。 |
 | NPU 与 VPU | 正常 | CDSP/HTP NPU 测试通过，包括 Hexagon v75、QNN 浮点和量化 Conv2d 负载。Iris VPU 的 H.264、HEVC、VP9 和 AV1 硬件解码可通过 V4L2 与 VA-API 使用；Firefox 和 Chrome 均走 VA-API。编码能力尚未验证。 |
 | 存储 | 正常 | UFS 存储可用，MCQ 已启用（实测日志为 9 个硬件队列、最大命令深度 64）。设备专属完整频率表仍待补充。 |

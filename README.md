@@ -5,6 +5,8 @@ English | [简体中文](README.zh-CN.md)
 This repository builds an Arch Linux ARM userspace, matching mainline Linux
 kernel, and Android boot images for the OnePlus Pad Pro (`caihong`). It is a
 development release for this device; review the status table before installing.
+The kernel source is maintained in [Osilvfe/linux](https://github.com/Osilvfe/linux),
+with Caihong device work built from the `caihong-v7.3` branch.
 
 ## Device status
 
@@ -20,6 +22,7 @@ development release for this device; review the status table before installing.
 | Audio | Working | Microphones and stereo speakers work. Speaker volume is lower than stock Android; Dolby and the complete stock tuning are not included. |
 | USB and external display | Working | USB host/device controllers and DP Alt Mode work. |
 | CPU and suspend | Working | CPU frequency scaling and both `s2idle` and deep suspend/resume work. Network reconnect after resume can be slow. The 3.3024 GHz boost is disabled by default. |
+| Gunyah virtualization | Mostly working | `/dev/gunyah`, resource-manager messaging, VM lifecycle, vCPUs, LEND and generic guest memory, CMA memory and SWIOTLB-backed crosvm guests work. Lightweight concurrent guests and virtio-blk have been validated. The resident firmware does not implement demand paging or dynamic device passthrough; crosvm network/GPU end-to-end use and signed QTVMs remain unverified. |
 | Battery and fast charging | Mostly working | Battery reporting and tested PPS/VOOC charging work. VOOC applies thermal current limits and can report transient retry/fault messages during entry; monitoring remains necessary. Other charging protocols are not yet supported. |
 | NPU and VPU | Working | CDSP/HTP NPU tests pass, including Hexagon v75, QNN float and quantized Conv2d workloads. Iris VPU H.264, HEVC, VP9 and AV1 hardware decoding work through V4L2 and VA-API; Firefox and Chrome use the VA-API path. Encoder support is untested. |
 | Storage | Working | UFS storage works with MCQ enabled (9 hardware queues and a maximum command depth of 64 in validated logs). A device-specific full frequency table is still pending. |
