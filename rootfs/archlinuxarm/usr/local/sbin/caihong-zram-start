@@ -1,0 +1,17 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-only
+set -eu
+modprobe zram num_devices=1
+if swapon --show=NAME --noheadings | grep -qx '/dev/zram0'; then
+	exit 0
+fi
+echo 1 > /sys/block/zram0/reset 2>/dev/null || true
+if grep -qw zstd /sys/block/zram0/comp_algorithm; then
+	echo zstd > /sys/block/zram0/comp_algorithm
+elif grep -qw lz4 /sys/block/zram0/comp_algorithm; then
+	echo lz4 > /sys/block/zram0/comp_algorithm
+fi
+MEM_BYTES=$(awk '/MemTotal:/ { printf "%.0f", $2 * 1024 }' /proc/meminfo)
+echo "$MEM_BYTES" > /sys/block/zram0/disksize
+mkswap -L zram0 /dev/zram0 >/dev/null
+swapon -p 100 /dev/zram0
