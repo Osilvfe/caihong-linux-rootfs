@@ -79,3 +79,16 @@ irq_map=(
 for entry in "${irq_map[@]}"; do
 	pin_irq "${entry%%:*}" "${entry#*:}"
 done
+
+# Enforce UFS 3.1 (1d84000.ufshc) block queue settings directly, since udev
+# may run before SCSI queue/scheduler settles and leave mq-deadline active.
+for blk in /sys/block/sd*; do
+	[ -e "$blk/device" ] || continue
+	case "$(readlink -f "$blk/device")" in
+		*1d84000.ufshc*)
+			write_if_exists none "$blk/queue/scheduler"
+			write_if_exists 256 "$blk/queue/read_ahead_kb"
+			write_if_exists 2 "$blk/queue/rq_affinity"
+			;;
+	esac
+done
