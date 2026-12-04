@@ -21,8 +21,7 @@ Before editing any boot command-line flags, test `s2idle` at runtime on the runn
    ```
 3. Record baseline sleep and power-domain counters before suspending:
    ```sh
-   sudo cat /sys/kernel/debug/qcom_stats/system_stats
-   sudo cat /sys/kernel/debug/qcom_stats/subsystem_sleep_stats
+   sudo head -n 20 /sys/kernel/debug/qcom_stats/{cxsd,aosd,ddr,adsp,cdsp,wpss}
    sudo cat /sys/kernel/debug/pm_genpd/pm_genpd_summary
    ```
 4. Suspend for 20–30 seconds and wake (via RTC alarm or power button):
@@ -32,13 +31,12 @@ Before editing any boot command-line flags, test `s2idle` at runtime on the runn
    If `rtcwake` is unavailable or blocked, run `systemctl suspend` and press the power button after 20–30 seconds.
 5. Immediately re-read the counters after resume:
    ```sh
-   sudo cat /sys/kernel/debug/qcom_stats/system_stats
-   sudo cat /sys/kernel/debug/qcom_stats/subsystem_sleep_stats
+   sudo head -n 20 /sys/kernel/debug/qcom_stats/{cxsd,aosd,ddr,adsp,cdsp,wpss}
    sudo cat /sys/kernel/debug/pm_genpd/pm_genpd_summary
    ```
 6. Interpret the results:
-   - **`system_stats`**: Look at `aosd` (Always-On Sleep Domain) and `cxsd` (CX Shutdown). Both `count` and accumulated sleep duration must increment (`> 0`) across the `s2idle` cycle.
-   - **`subsystem_sleep_stats`**: Confirm active remote processors/subsystems (such as `adsp`, `cdsp`, `wpss`/`wlan`) also increment their sleep counts instead of holding CX active.
+   - **`cxsd` and `aosd`**: Look at `/sys/kernel/debug/qcom_stats/cxsd` (CX Shutdown) and `/sys/kernel/debug/qcom_stats/aosd` (Always-On Sleep Domain). Both `Count` and `Accumulated Duration` must increment (`> 0`) across the `s2idle` cycle.
+   - **Subsystem files (`adsp`, `cdsp`, `wpss`, `apss`, `gpu`, `display`)**: Confirm active remote processors/subsystems also increment their sleep counts instead of holding CX active.
    - **`pm_genpd_summary`**: Check for any power domains (`gdsc`, `rpmhpd`) stuck `on` with `0` active devices or active consumers preventing CX collapse.
 
 If `cxsd` or `aosd` stays at `0`, proceed to Stage 2 carefully to diagnose whether the early-bringup kernel flags or a driver runtime-PM vote is blocking CX collapse.
@@ -119,7 +117,7 @@ Remove **strictly ONE flag per build-flash-boot test cycle**, in this exact orde
 
 ## Stage 3: Switch Default Sleep to `mem_sleep_default=s2idle`
 
-> **Mandatory Gate:** Do **NOT** set `mem_sleep_default=s2idle` in `config/caihong-direct-root-cmdline.txt` until Stage 1 and Stage 2 confirm that **both `cxsd > 0` and `aosd > 0`** in `/sys/kernel/debug/qcom_stats/system_stats` during `s2idle` (and idle power drain is verified). Enabling `s2idle` without `cxsd` and `aosd` will cause heavy standby battery drain.
+> **Mandatory Gate:** Do **NOT** set `mem_sleep_default=s2idle` in `config/caihong-direct-root-cmdline.txt` until Stage 1 and Stage 2 confirm that **both `cxsd > 0` and `aosd > 0`** in `/sys/kernel/debug/qcom_stats/{cxsd,aosd}` during `s2idle` (and idle power drain is verified). Enabling `s2idle` without `cxsd` and `aosd` will cause heavy standby battery drain.
 
 Once `cxsd > 0` and `aosd > 0` are confirmed in `s2idle`:
 
@@ -129,6 +127,6 @@ Once `cxsd > 0` and `aosd > 0` are confirmed in `s2idle`:
    ```sh
    cat /sys/power/mem_sleep   # expected: [s2idle] deep
    sudo rtcwake -m mem -s 20
-   sudo cat /sys/kernel/debug/qcom_stats/system_stats
+   sudo head -n 20 /sys/kernel/debug/qcom_stats/{cxsd,aosd,ddr}
    ```
 4. Confirm `cxsd` and `aosd` counters increment and Wi-Fi, Bluetooth, display, input, and IRQ affinities (`/usr/lib/systemd/system-sleep/caihong-perf-tune`) recover cleanly after resume.
