@@ -1,0 +1,12 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-only
+# Copyright (c) 2026 Osilvfe <osilvfe@gmail.com>
+set -eu
+
+case ${1:-} in
+	post)
+		if [ -x /usr/local/sbin/caihong-perf-tune ]; then
+			exec /usr/local/sbin/caihong-perf-tune
+		fi
+		;;
+esac
