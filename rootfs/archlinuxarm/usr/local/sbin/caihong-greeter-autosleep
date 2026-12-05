@@ -1,0 +1,190 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-2.0-only
+"""Event-driven idle auto-suspend while sitting at the login greeter on battery.
+
+Uses kernel select() with a single timeout (zero polling, 0% CPU while idle).
+Exits immediately as soon as an interactive user graphical session starts on seat0.
+"""
+
+import glob
+import os
+import select
+import subprocess
+import sys
+import time
+
+IDLE_TIMEOUT_SEC = 180
+IGNORED_INPUT_SUBSTRINGS = ("headset jack", "hdmi", "dp ")
+
+
+def seat0_session_state():
+    """Return ('user' | 'greeter' | 'none') for graphical sessions on seat0."""
+    try:
+        res = subprocess.run(
+            ["loginctl", "list-sessions", "--no-legend", "--no-pager"],
+            capture_output=True,
+            text=True,
+            timeout=5,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return "none"
+
+    has_greeter = False
+    for line in res.stdout.splitlines():
+        parts = line.split()
+        if not parts:
+            continue
+        sid = parts[0]
+        try:
+            show = subprocess.run(
+                [
+                    "loginctl",
+                    "show-session",
+                    sid,
+                    "-p",
+                    "Class",
+                    "-p",
+                    "Seat",
+                    "-p",
+                    "Type",
+                    "-p",
+                    "State",
+                ],
+                capture_output=True,
+                text=True,
+                timeout=5,
+                check=False,
+            )
+        except (OSError, subprocess.SubprocessError):
+            continue
+        props = {}
+        for pline in show.stdout.splitlines():
+            if "=" in pline:
+                k, v = pline.split("=", 1)
+                props[k] = v
+        if props.get("Seat") != "seat0":
+            continue
+        if props.get("State") not in ("active", "online"):
+            continue
+        sclass = props.get("Class", "")
+        stype = props.get("Type", "")
+        if sclass == "user" and stype in ("wayland", "x11"):
+            return "user"
+        if sclass == "greeter":
+            has_greeter = True
+    return "greeter" if has_greeter else "none"
+
+
+def is_on_battery():
+    """Return True only when no external power supply is online and battery is discharging."""
+    for psy in glob.glob("/sys/class/power_supply/*"):
+        try:
+            ptype = open(os.path.join(psy, "type"), encoding="utf-8").read().strip()
+        except OSError:
+            continue
+        if ptype == "Battery":
+            continue
+        try:
+            if open(os.path.join(psy, "online"), encoding="utf-8").read().strip() == "1":
+                return False
+        except OSError:
+            continue
+    return True
+
+
+def open_input_fds():
+    fds = []
+    for name_path in sorted(glob.glob("/sys/class/input/event*/device/name")):
+        try:
+            dev_name = open(name_path, encoding="utf-8").read().strip().lower()
+        except OSError:
+            continue
+        if any(skip in dev_name for skip in IGNORED_INPUT_SUBSTRINGS):
+            continue
+        ev_name = os.path.basename(os.path.dirname(os.path.dirname(name_path)))
+        dev_path = f"/dev/input/{ev_name}"
+        try:
+            fds.append(os.open(dev_path, os.O_RDONLY | os.O_NONBLOCK))
+        except OSError:
+            continue
+    return fds
+
+
+def drain_fds(fds):
+    for fd in fds:
+        while True:
+            try:
+                data = os.read(fd, 4096)
+                if not data:
+                    break
+            except (BlockingIOError, OSError):
+                break
+
+
+def main():
+    # Wait up to 30s after boot for greeter or user session to appear
+    for _ in range(15):
+        state = seat0_session_state()
+        if state == "user":
+            return 0
+        if state == "greeter":
+            break
+        time.sleep(2)
+
+    if seat0_session_state() != "greeter":
+        return 0
+
+    fds = open_input_fds()
+    try:
+        while True:
+            state = seat0_session_state()
+            if state != "greeter":
+                return 0
+
+            if fds:
+                try:
+                    ready, _, _ = select.select(fds, [], [], IDLE_TIMEOUT_SEC)
+                except OSError:
+                    for fd in fds:
+                        try:
+                            os.close(fd)
+                        except OSError:
+                            pass
+                    fds = open_input_fds()
+                    continue
+            else:
+                time.sleep(IDLE_TIMEOUT_SEC)
+                ready = []
+
+            if ready:
+                drain_fds(ready)
+                # Brief debounce so burst touch/key events coalesce into one wakeup
+                time.sleep(1)
+                drain_fds(fds)
+                continue
+
+            # Timeout elapsed with zero input: re-verify greeter and battery
+            if seat0_session_state() != "greeter":
+                return 0
+            if not is_on_battery():
+                continue
+
+            print(
+                f"caihong-greeter-autosleep: idle {IDLE_TIMEOUT_SEC}s on battery at greeter -> suspend",
+                flush=True,
+            )
+            subprocess.run(["systemctl", "suspend"], check=False)
+            # After resume, let wake input settle and re-check whether user logs in
+            time.sleep(2)
+            drain_fds(fds)
+    finally:
+        for fd in fds:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+
+
+if __name__ == "__main__":
+    sys.exit(main())

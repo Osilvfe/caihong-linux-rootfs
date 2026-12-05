@@ -1,0 +1,11 @@
+[Unit]
+Description=Idle s2idle auto-suspend while waiting at login greeter on battery
+After=systemd-logind.service plasmalogin.service
+
+[Service]
+Type=simple
+ExecStart=/usr/local/sbin/caihong-greeter-autosleep
+Nice=10
+
+[Install]
+WantedBy=multi-user.target
