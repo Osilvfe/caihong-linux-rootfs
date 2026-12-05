@@ -3,8 +3,8 @@ Description=Retry pairing a recently docked Caihong pen
 
 [Timer]
 OnBootSec=20s
-OnUnitInactiveSec=20s
-AccuracySec=2s
+OnUnitInactiveSec=60s
+AccuracySec=5s
 Unit=caihong-pen-pair.service
 
 [Install]

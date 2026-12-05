@@ -3,8 +3,8 @@ Description=Retry Caihong pen recovery after boot or reconnection
 
 [Timer]
 OnBootSec=15s
-OnUnitInactiveSec=15s
-AccuracySec=1s
+OnUnitInactiveSec=60s
+AccuracySec=5s
 Unit=caihong-pen-autoconnect.service
 
 [Install]
