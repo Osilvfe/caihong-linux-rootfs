@@ -92,3 +92,8 @@ for blk in /sys/block/sd*; do
 			;;
 	esac
 done
+
+# Prefer s2idle for Qualcomm CXSD/DDR power collapse and clean display resume.
+if [ -w /sys/power/mem_sleep ] && grep -qw s2idle /sys/power/mem_sleep; then
+    echo s2idle > /sys/power/mem_sleep 2>/dev/null || true
+fi
