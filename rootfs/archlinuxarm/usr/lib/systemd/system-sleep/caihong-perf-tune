@@ -3,10 +3,40 @@
 # Copyright (c) 2026 Osilvfe <osilvfe@gmail.com>
 set -eu
 
-case ${1:-} in
+STATE_GOV=/run/caihong-pre-sleep-gov
+
+case "${1:-}" in
+	pre)
+		# Park CPU policies at min OPP (powersave) before s2idle so qcom-cpufreq-hw
+		# drops active-only EBI (DDR) from 1555+ MHz to 547 MHz and L3 from 46 to 9.8 GB/s.
+		rm -f "$STATE_GOV"
+		for p in /sys/devices/system/cpu/cpufreq/policy*; do
+			[ -w "$p/scaling_governor" ] || continue
+			gov=$(cat "$p/scaling_governor" 2>/dev/null || echo schedutil)
+			printf '%s %s\n' "$p" "$gov" >> "$STATE_GOV"
+			echo powersave > "$p/scaling_governor" 2>/dev/null || true
+		done
+		;;
 	post)
+		# Restore CPU governors immediately on wake
+		if [ -r "$STATE_GOV" ]; then
+			while read -r p gov; do
+				[ -w "$p/scaling_governor" ] && echo "${gov:-schedutil}" > "$p/scaling_governor" 2>/dev/null || true
+			done < "$STATE_GOV"
+			rm -f "$STATE_GOV"
+		else
+			for p in /sys/devices/system/cpu/cpufreq/policy*; do
+				[ -w "$p/scaling_governor" ] && echo schedutil > "$p/scaling_governor" 2>/dev/null || true
+			done
+		fi
+
 		if [ -x /usr/local/sbin/caihong-perf-tune ]; then
-			exec /usr/local/sbin/caihong-perf-tune
+			/usr/local/sbin/caihong-perf-tune || true
+		fi
+
+		# Background fast Wi-Fi reconnect so resume itself is never delayed
+		if [ -x /usr/local/sbin/caihong-wifi-fast-wake ] && [ -r /run/caihong-last-wifi ]; then
+			systemd-run --no-block --quiet --unit=caihong-wifi-fast-wake /usr/local/sbin/caihong-wifi-fast-wake >/dev/null 2>&1 || true
 		fi
 		;;
 esac

@@ -1,0 +1,53 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-only
+# Fast Wi-Fi reconnect after s2idle by probing the last-used channel (~0.2s)
+# instead of waiting 9-18s for a full WORLD passive scan across 2.4/5/6 GHz.
+set -eu
+
+STATE=/run/caihong-last-wifi
+[ -r "$STATE" ] || exit 0
+# shellcheck disable=SC1090
+. "$STATE"
+
+[ -n "${UUID:-}" ] || exit 0
+DEV=${DEV:-wlp1s0}
+
+[ "$(nmcli -t -f WIFI general status 2>/dev/null || true)" = "enabled" ] || exit 0
+[ "$(nmcli -g connection.autoconnect con show uuid "$UUID" 2>/dev/null || true)" = "yes" ] || exit 0
+
+# Wait up to 4s for NetworkManager to bring the Wi-Fi interface to disconnected
+i=0
+while [ "$i" -lt 80 ]; do
+	st=$(nmcli -t -f DEVICE,STATE dev status 2>/dev/null | awk -F: -v d="$DEV" '$1==d {print $2; exit}')
+	case "$st" in
+		connected|connecting*) exit 0 ;;
+		disconnected) break ;;
+	esac
+	sleep 0.05
+	i=$((i + 1))
+done
+
+st=$(nmcli -t -f DEVICE,STATE dev status 2>/dev/null | awk -F: -v d="$DEV" '$1==d {print $2; exit}')
+[ "$st" = "disconnected" ] || exit 0
+
+SCAN_OUT=""
+ABORTED=0
+if [ -n "${FREQ:-}" ] && [ "$FREQ" -gt 2400 ] 2>/dev/null; then
+	if ! SCAN_OUT=$(iw dev "$DEV" scan freq "$FREQ" 2>/dev/null); then
+		iw dev "$DEV" scan abort >/dev/null 2>&1 || true
+		ABORTED=1
+		sleep 0.05
+		SCAN_OUT=$(iw dev "$DEV" scan freq "$FREQ" 2>/dev/null || true)
+	fi
+fi
+
+# Only force-connect if the previous AP was actually seen on this channel
+if [ -n "${BSSID:-}" ] && printf '%s\n' "$SCAN_OUT" | grep -iq "$BSSID"; then
+	st=$(nmcli -t -f DEVICE,STATE dev status 2>/dev/null | awk -F: -v d="$DEV" '$1==d {print $2; exit}')
+	if [ "$st" = "disconnected" ]; then
+		nmcli -w 6 connection up uuid "$UUID" >/dev/null 2>&1 || true
+	fi
+elif [ "$ABORTED" -eq 1 ]; then
+	# Tablet may have moved to another location: restore a normal full scan
+	nmcli dev wifi rescan ifname "$DEV" >/dev/null 2>&1 || true
+fi
