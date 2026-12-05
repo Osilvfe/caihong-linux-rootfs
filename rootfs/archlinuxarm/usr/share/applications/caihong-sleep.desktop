@@ -1,0 +1,16 @@
+# SPDX-License-Identifier: GPL-2.0-only
+
+[Desktop Entry]
+Type=Application
+Name=Sleep
+Name[zh_CN]=休眠
+Name[vi]=Ngủ
+Comment=Suspend the tablet to s2idle
+Comment[zh_CN]=将平板挂起到 s2idle 休眠状态
+Comment[vi]=Đưa máy vào chế độ ngủ s2idle
+Exec=/usr/bin/systemctl suspend
+Icon=system-suspend
+Terminal=false
+Categories=System;
+Keywords=sleep;suspend;s2idle;standby;
+StartupNotify=false
