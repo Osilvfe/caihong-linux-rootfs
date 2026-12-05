@@ -18,7 +18,7 @@ case "${1:-}" in
 		done
 		;;
 	post)
-		# Restore CPU governors immediately on wake
+		# Restore CPU governors inline (<1 ms) so resume runs at full speed immediately
 		if [ -r "$STATE_GOV" ]; then
 			while read -r p gov; do
 				[ -w "$p/scaling_governor" ] && echo "${gov:-schedutil}" > "$p/scaling_governor" 2>/dev/null || true
@@ -30,11 +30,11 @@ case "${1:-}" in
 			done
 		fi
 
+		# Run IRQ/runtime tuning and fast Wi-Fi reconnect asynchronously so user.slice
+		# and display thaw immediately instead of waiting ~190 ms on system-sleep post.
 		if [ -x /usr/local/sbin/caihong-perf-tune ]; then
-			/usr/local/sbin/caihong-perf-tune || true
+			systemd-run --no-block --quiet --unit=caihong-perf-tune-resume /usr/local/sbin/caihong-perf-tune >/dev/null 2>&1 || true
 		fi
-
-		# Background fast Wi-Fi reconnect so resume itself is never delayed
 		if [ -x /usr/local/sbin/caihong-wifi-fast-wake ] && [ -r /run/caihong-last-wifi ]; then
 			systemd-run --no-block --quiet --unit=caihong-wifi-fast-wake /usr/local/sbin/caihong-wifi-fast-wake >/dev/null 2>&1 || true
 		fi
