@@ -40,16 +40,16 @@ pin_irq()
 # Use the timer-events-oriented (TEO) cpuidle governor for ARM64 idle selection.
 write_if_exists teo /sys/devices/system/cpu/cpuidle/current_governor
 
-# Lock active UFS frequency at 403 MHz, disable clkscale polling, widen clock
+# Allow UFS devfreq scaling down to 100 MHz with clkscale enabled, widen clock
 # gating idle delay to 250 ms, and disable Auto-Hibern8 if writable.
-write_if_exists 403000000 /sys/class/devfreq/1d84000.ufshc/min_freq
-write_if_exists 0 /sys/devices/platform/soc@0/1d84000.ufshc/clkscale_enable
+write_if_exists 100000000 /sys/class/devfreq/1d84000.ufshc/min_freq
+write_if_exists 1 /sys/devices/platform/soc@0/1d84000.ufshc/clkscale_enable
 write_if_exists 250 /sys/devices/platform/soc@0/1d84000.ufshc/clkgate_delay_ms
 write_if_exists 0 /sys/devices/platform/soc@0/1d84000.ufshc/auto_hibern8
 
-# Raise Adreno GPU min_freq to 366 MHz with 20 ms devfreq polling to smooth
-# compositing and avoid rapid low-OPP oscillation.
-write_if_exists 366000000 /sys/class/devfreq/3d00000.gpu/min_freq
+# Set Adreno GPU min_freq to 231 MHz with 20 ms devfreq polling to balance
+# idle power and smooth compositing.
+write_if_exists 231000000 /sys/class/devfreq/3d00000.gpu/min_freq
 write_if_exists 20 /sys/class/devfreq/3d00000.gpu/polling_interval
 
 # Constrain Transparent Huge Pages to madvise and defer background compaction.
