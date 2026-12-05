@@ -3,37 +3,38 @@
 # Copyright (c) 2026 Osilvfe <osilvfe@gmail.com>
 set -eu
 
-STATE_GOV=/run/caihong-pre-sleep-gov
+STATE_MAXFREQ=/run/caihong-pre-sleep-maxfreq
 STATE_WIFI_PCI=/run/caihong-pre-sleep-wifi-pci
 WIFI_LOCK=/run/caihong-wifi-resume.lock
 WIFI_DRV=/sys/bus/pci/drivers/ath12k_wifi7_pci
 
 case "${1:-}" in
 	pre)
-		# Park CPU policies at min OPP (powersave) before s2idle so qcom-cpufreq-hw
-		# drops active-only EBI (DDR) from 1555+ MHz to 547 MHz and L3 from 46 to 9.8 GB/s.
-		rm -f "$STATE_GOV"
+		# Clamp CPU policies to min OPP via scaling_max_freq (~0.17 ms) instead of
+		# switching scaling_governor to powersave (~43 ms sugov teardown/recreate),
+		# keeping qcom-cpufreq-hw active-only DDR at 547 MHz during s2idle.
+		: > "$STATE_MAXFREQ"
 		for p in /sys/devices/system/cpu/cpufreq/policy*; do
-			[ -w "$p/scaling_governor" ] || continue
-			gov=$(cat "$p/scaling_governor" 2>/dev/null || echo schedutil)
-			printf "%s %s\n" "$p" "$gov" >> "$STATE_GOV"
-			echo powersave > "$p/scaling_governor" 2>/dev/null || true
+			[ -w "$p/scaling_max_freq" ] || continue
+			read -r cur_max < "$p/scaling_max_freq" 2>/dev/null || continue
+			read -r min_f < "$p/cpuinfo_min_freq" 2>/dev/null || continue
+			printf "%s %s\n" "$p" "$cur_max" >> "$STATE_MAXFREQ"
+			printf "%s\n" "$min_f" > "$p/scaling_max_freq" 2>/dev/null || true
 		done
 
 		# Drop UFS and GPU min_freq floors before sleep (caihong-perf-tune restores them on post).
-		[ -w /sys/class/devfreq/1d84000.ufshc/min_freq ] && echo 100000000 > /sys/class/devfreq/1d84000.ufshc/min_freq 2>/dev/null || true
-		[ -w /sys/class/devfreq/3d00000.gpu/min_freq ] && echo 231000000 > /sys/class/devfreq/3d00000.gpu/min_freq 2>/dev/null || true
+		[ -w /sys/class/devfreq/1d84000.ufshc/min_freq ] && printf "100000000\n" > /sys/class/devfreq/1d84000.ufshc/min_freq 2>/dev/null || true
+		[ -w /sys/class/devfreq/3d00000.gpu/min_freq ] && printf "231000000\n" > /sys/class/devfreq/3d00000.gpu/min_freq 2>/dev/null || true
 
 		# Detach ath12k_wifi7_pci before s2idle on battery so WCN7850 MHI/firmware
 		# cold-boot (~550-600 ms) does not block display resume; rebind asynchronously
-		# on post. Skip detach while actively Charging because PPS charger sessions
-		# (sc8547) can abort s2idle before PCIe asserts PERST#, leaving WCN7850
-		# without a clean bus reset for an immediate re-probe.
-		bat_status=$(cat /sys/class/power_supply/qcom-battmgr-bat/status 2>/dev/null || true)
+		# via caihong-resume.service. Skip detach while actively Charging because PPS
+		# charger sessions (sc8547) can abort s2idle before PCIe asserts PERST#.
+		read -r bat_status < /sys/class/power_supply/qcom-battmgr-bat/status 2>/dev/null || bat_status=""
 		if [ "$bat_status" != "Charging" ] && [ ! -e /etc/caihong-wifi-always-on ]; then
 			(
 				flock -w 3 9 || exit 0
-				pre_ok=$(cat /sys/power/suspend_stats/success 2>/dev/null || echo 0)
+				read -r pre_ok < /sys/power/suspend_stats/success 2>/dev/null || pre_ok=0
 				for devpath in "$WIFI_DRV"/0000:*; do
 					[ -e "$devpath" ] || continue
 					pci_dev=${devpath##*/}
@@ -45,8 +46,6 @@ case "${1:-}" in
 						mac=$(cat "$n/address" 2>/dev/null | tr "A-Z" "a-z" || true)
 						break
 					done
-					# Never persist QCA cold-probe dummy MAC (00:03:7f:*); leave empty
-					# so resume falls back to caihong-hardware-mac if needed.
 					case "$mac" in
 						00:03:7f:*) mac="" ;;
 					esac
@@ -64,25 +63,19 @@ case "${1:-}" in
 		fi
 		;;
 	post)
-		# Restore CPU governors inline (<1 ms) so resume runs at full speed immediately
-		if [ -r "$STATE_GOV" ]; then
-			while read -r p gov; do
-				[ -w "$p/scaling_governor" ] && echo "${gov:-schedutil}" > "$p/scaling_governor" 2>/dev/null || true
-			done < "$STATE_GOV"
-			rm -f "$STATE_GOV"
+		# Restore CPU max frequencies inline using shell builtins (~0.11 ms, zero forks)
+		# so systemd-sleep exits immediately and logind/KWin wakes display without delay.
+		# Async Wi-Fi rebind and perf tuning run in caihong-resume.service (After=suspend.target).
+		if [ -r "$STATE_MAXFREQ" ]; then
+			while read -r p max_f; do
+				[ -n "${max_f:-}" ] && [ -w "$p/scaling_max_freq" ] && printf "%s\n" "$max_f" > "$p/scaling_max_freq" 2>/dev/null || true
+			done < "$STATE_MAXFREQ"
 		else
 			for p in /sys/devices/system/cpu/cpufreq/policy*; do
-				[ -w "$p/scaling_governor" ] && echo schedutil > "$p/scaling_governor" 2>/dev/null || true
+				[ -w "$p/scaling_max_freq" ] || continue
+				read -r max_f < "$p/cpuinfo_max_freq" 2>/dev/null || continue
+				printf "%s\n" "$max_f" > "$p/scaling_max_freq" 2>/dev/null || true
 			done
-		fi
-
-		# Run IRQ/runtime tuning and async Wi-Fi rebind + fast-wake so display and
-		# user.slice thaw immediately without waiting on WCN7850 firmware boot.
-		if [ -x /usr/local/sbin/caihong-perf-tune ]; then
-			systemd-run --no-block --quiet --collect --unit=caihong-perf-tune-resume /bin/sh -c '/usr/local/sbin/caihong-perf-tune; sleep 0.2; systemctl --no-block start iio-sensor-proxy.service >/dev/null 2>&1 || true' >/dev/null 2>&1 || true
-		fi
-		if [ -x /usr/local/sbin/caihong-wifi-fast-wake ] && { [ -r "$STATE_WIFI_PCI" ] || [ -r /run/caihong-last-wifi ]; }; then
-			systemd-run --no-block --quiet --collect --unit=caihong-wifi-fast-wake /usr/local/sbin/caihong-wifi-fast-wake >/dev/null 2>&1 || true
 		fi
 		;;
 esac

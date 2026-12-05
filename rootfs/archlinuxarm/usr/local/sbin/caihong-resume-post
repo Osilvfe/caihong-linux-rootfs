@@ -1,0 +1,19 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-only
+# Run post-suspend Wi-Fi rebind and runtime/IRQ tuning in parallel after
+# suspend.target so system-sleep exits immediately for KWin display wake.
+set -eu
+
+if [ -x /usr/local/sbin/caihong-wifi-fast-wake ] && { [ -r /run/caihong-pre-sleep-wifi-pci ] || [ -r /run/caihong-last-wifi ]; }; then
+	/usr/local/sbin/caihong-wifi-fast-wake >/dev/null 2>&1 &
+fi
+
+if [ -x /usr/local/sbin/caihong-perf-tune ]; then
+	(
+		/usr/local/sbin/caihong-perf-tune >/dev/null 2>&1 || true
+		sleep 0.2
+		systemctl --no-block start iio-sensor-proxy.service >/dev/null 2>&1 || true
+	) &
+fi
+
+wait
