@@ -1,0 +1,30 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-only
+# Toggle the OnePlus Pogo keyboard serial driver (oneplus_pogo) on demand.
+set -eu
+
+SER=/sys/devices/platform/soc@0/8c0000.geniqup/a9c000.serial
+
+case "${1:-status}" in
+	on)
+		modprobe oneplus_pogo
+		echo "OnePlus Pogo keyboard enabled (a9c000.serial: $(cat "$SER/power/runtime_status" 2>/dev/null || echo unknown))"
+		;;
+	off)
+		modprobe -r oneplus_pogo 2>/dev/null || true
+		sleep 0.3
+		echo "OnePlus Pogo keyboard disabled (a9c000.serial: $(cat "$SER/power/runtime_status" 2>/dev/null || echo unknown))"
+		;;
+	status)
+		if lsmod | grep -q '^oneplus_pogo '; then
+			state=enabled
+		else
+			state=disabled
+		fi
+		echo "oneplus_pogo: $state (a9c000.serial: $(cat "$SER/power/runtime_status" 2>/dev/null || echo unknown))"
+		;;
+	*)
+		echo "Usage: caihong-pogo-keyboard {on|off|status}" >&2
+		exit 2
+		;;
+esac
