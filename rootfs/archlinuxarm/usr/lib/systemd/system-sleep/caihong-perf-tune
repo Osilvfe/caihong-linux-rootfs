@@ -20,6 +20,10 @@ case "${1:-}" in
 			echo powersave > "$p/scaling_governor" 2>/dev/null || true
 		done
 
+		# Drop UFS and GPU min_freq floors before sleep (caihong-perf-tune restores them on post).
+		[ -w /sys/class/devfreq/1d84000.ufshc/min_freq ] && echo 100000000 > /sys/class/devfreq/1d84000.ufshc/min_freq 2>/dev/null || true
+		[ -w /sys/class/devfreq/3d00000.gpu/min_freq ] && echo 231000000 > /sys/class/devfreq/3d00000.gpu/min_freq 2>/dev/null || true
+
 		# Detach ath12k_wifi7_pci before s2idle so WCN7850 MHI/firmware cold-boot
 		# (~550-600 ms) does not block display resume; rebind asynchronously on post.
 		(
@@ -68,7 +72,7 @@ case "${1:-}" in
 		# Run IRQ/runtime tuning and async Wi-Fi rebind + fast-wake so display and
 		# user.slice thaw immediately without waiting on WCN7850 firmware boot.
 		if [ -x /usr/local/sbin/caihong-perf-tune ]; then
-			systemd-run --no-block --quiet --collect --unit=caihong-perf-tune-resume /usr/local/sbin/caihong-perf-tune >/dev/null 2>&1 || true
+			systemd-run --no-block --quiet --collect --unit=caihong-perf-tune-resume /bin/sh -c '/usr/local/sbin/caihong-perf-tune; sleep 0.2; systemctl --no-block start iio-sensor-proxy.service >/dev/null 2>&1 || true' >/dev/null 2>&1 || true
 		fi
 		if [ -x /usr/local/sbin/caihong-wifi-fast-wake ] && { [ -r "$STATE_WIFI_PCI" ] || [ -r /run/caihong-last-wifi ]; }; then
 			systemd-run --no-block --quiet --collect --unit=caihong-wifi-fast-wake /usr/local/sbin/caihong-wifi-fast-wake >/dev/null 2>&1 || true
