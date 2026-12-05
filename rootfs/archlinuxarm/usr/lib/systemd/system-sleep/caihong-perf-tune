@@ -24,37 +24,44 @@ case "${1:-}" in
 		[ -w /sys/class/devfreq/1d84000.ufshc/min_freq ] && echo 100000000 > /sys/class/devfreq/1d84000.ufshc/min_freq 2>/dev/null || true
 		[ -w /sys/class/devfreq/3d00000.gpu/min_freq ] && echo 231000000 > /sys/class/devfreq/3d00000.gpu/min_freq 2>/dev/null || true
 
-		# Detach ath12k_wifi7_pci before s2idle so WCN7850 MHI/firmware cold-boot
-		# (~550-600 ms) does not block display resume; rebind asynchronously on post.
-		(
-			flock -w 3 9 || exit 0
-			for devpath in "$WIFI_DRV"/0000:*; do
-				[ -e "$devpath" ] || continue
-				pci_dev=${devpath##*/}
-				netdev=""
-				mac=""
-				for n in "/sys/bus/pci/devices/$pci_dev"/net/*; do
-					[ -e "$n" ] || continue
-					netdev=${n##*/}
-					mac=$(cat "$n/address" 2>/dev/null | tr "A-Z" "a-z" || true)
+		# Detach ath12k_wifi7_pci before s2idle on battery so WCN7850 MHI/firmware
+		# cold-boot (~550-600 ms) does not block display resume; rebind asynchronously
+		# on post. Skip detach while actively Charging because PPS charger sessions
+		# (sc8547) can abort s2idle before PCIe asserts PERST#, leaving WCN7850
+		# without a clean bus reset for an immediate re-probe.
+		bat_status=$(cat /sys/class/power_supply/qcom-battmgr-bat/status 2>/dev/null || true)
+		if [ "$bat_status" != "Charging" ] && [ ! -e /etc/caihong-wifi-always-on ]; then
+			(
+				flock -w 3 9 || exit 0
+				pre_ok=$(cat /sys/power/suspend_stats/success 2>/dev/null || echo 0)
+				for devpath in "$WIFI_DRV"/0000:*; do
+					[ -e "$devpath" ] || continue
+					pci_dev=${devpath##*/}
+					netdev=""
+					mac=""
+					for n in "/sys/bus/pci/devices/$pci_dev"/net/*; do
+						[ -e "$n" ] || continue
+						netdev=${n##*/}
+						mac=$(cat "$n/address" 2>/dev/null | tr "A-Z" "a-z" || true)
+						break
+					done
+					# Never persist QCA cold-probe dummy MAC (00:03:7f:*); leave empty
+					# so resume falls back to caihong-hardware-mac if needed.
+					case "$mac" in
+						00:03:7f:*) mac="" ;;
+					esac
+					tmp="${STATE_WIFI_PCI}.$$"
+					printf "PCI_DEV=%s\nPCI_DRV=%s\nNETDEV=%s\nMAC=%s\nPRE_SUSPEND_SUCCESS=%s\n" \
+						"$pci_dev" "$WIFI_DRV" "$netdev" "$mac" "$pre_ok" > "$tmp"
+					chmod 0644 "$tmp"
+					mv -f "$tmp" "$STATE_WIFI_PCI"
+					if ! printf "%s\n" "$pci_dev" > "$WIFI_DRV/unbind" 2>/dev/null; then
+						rm -f "$STATE_WIFI_PCI"
+					fi
 					break
 				done
-				# Never persist QCA cold-probe dummy MAC (00:03:7f:*); leave empty
-				# so resume falls back to caihong-hardware-mac if needed.
-				case "$mac" in
-					00:03:7f:*) mac="" ;;
-				esac
-				tmp="${STATE_WIFI_PCI}.$$"
-				printf "PCI_DEV=%s\nPCI_DRV=%s\nNETDEV=%s\nMAC=%s\n" \
-					"$pci_dev" "$WIFI_DRV" "$netdev" "$mac" > "$tmp"
-				chmod 0644 "$tmp"
-				mv -f "$tmp" "$STATE_WIFI_PCI"
-				if ! printf "%s\n" "$pci_dev" > "$WIFI_DRV/unbind" 2>/dev/null; then
-					rm -f "$STATE_WIFI_PCI"
-				fi
-				break
-			done
-		) 9>"$WIFI_LOCK" || true
+			) 9>"$WIFI_LOCK" || true
+		fi
 		;;
 	post)
 		# Restore CPU governors inline (<1 ms) so resume runs at full speed immediately

@@ -18,10 +18,17 @@ if [ -r "$STATE_PCI" ]; then
 	PCI_DRV=""
 	NETDEV=""
 	MAC=""
+	PRE_SUSPEND_SUCCESS=""
 	# shellcheck disable=SC1090
 	. "$STATE_PCI"
 
 	if [ -n "$PCI_DEV" ] && [ -n "$PCI_DRV" ] && [ -e "/sys/bus/pci/devices/$PCI_DEV" ]; then
+		# If s2idle aborted before PCIe PERST# ran, let MHI/SMMU settle briefly before re-probe.
+		cur_ok=$(cat /sys/power/suspend_stats/success 2>/dev/null || echo 0)
+		if [ -n "$PRE_SUSPEND_SUCCESS" ] && [ "$cur_ok" = "$PRE_SUSPEND_SUCCESS" ]; then
+			sleep 1
+		fi
+
 		if [ ! -e "$PCI_DRV/$PCI_DEV" ]; then
 			printf "%s\n" "$PCI_DEV" > "$PCI_DRV/bind" 2>/dev/null || true
 		fi
