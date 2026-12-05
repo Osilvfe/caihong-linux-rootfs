@@ -1,13 +1,95 @@
 #!/bin/sh
 # SPDX-License-Identifier: GPL-2.0-only
-# Fast Wi-Fi reconnect after s2idle by probing the last-used channel (~0.2s)
-# instead of waiting 9-18s for a full WORLD passive scan across 2.4/5/6 GHz.
+# Rebind ath12k_wifi7_pci asynchronously after display resume (if detached
+# before s2idle), restore hardware WLAN MAC, and reconnect via single-channel
+# (~0.2s) scan instead of a 9-18s full WORLD passive scan.
 set -eu
 
-STATE=/run/caihong-last-wifi
-[ -r "$STATE" ] || exit 0
+WIFI_LOCK=/run/caihong-wifi-resume.lock
+STATE_PCI=/run/caihong-pre-sleep-wifi-pci
+STATE_WIFI=/run/caihong-last-wifi
+
+exec 9>"$WIFI_LOCK"
+flock -w 10 9 || exit 0
+
+# Phase 1: Rebind PCIe Wi-Fi driver and restore factory WLAN MAC if detached pre-sleep
+if [ -r "$STATE_PCI" ]; then
+	PCI_DEV=""
+	PCI_DRV=""
+	NETDEV=""
+	MAC=""
+	# shellcheck disable=SC1090
+	. "$STATE_PCI"
+
+	if [ -n "$PCI_DEV" ] && [ -n "$PCI_DRV" ] && [ -e "/sys/bus/pci/devices/$PCI_DEV" ]; then
+		if [ ! -e "$PCI_DRV/$PCI_DEV" ]; then
+			printf "%s\n" "$PCI_DEV" > "$PCI_DRV/bind" 2>/dev/null || true
+		fi
+		if [ -e "$PCI_DRV/$PCI_DEV" ]; then
+			rm -f "$STATE_PCI"
+		fi
+
+		# Wait specifically for the expected netdev (e.g. wlp1s0) so we do not
+		# race systemd-udevd while it is renaming transient wlan0 -> wlp1s0.
+		iface=""
+		i=0
+		if [ -n "$NETDEV" ]; then
+			while [ "$i" -lt 200 ]; do
+				if [ -r "/sys/class/net/$NETDEV/address" ]; then
+					iface="$NETDEV"
+					break
+				fi
+				sleep 0.02
+				i=$((i + 1))
+			done
+		fi
+		if [ -z "$iface" ]; then
+			i=0
+			while [ "$i" -lt 100 ]; do
+				for n in "/sys/bus/pci/devices/$PCI_DEV"/net/*; do
+					if [ -r "$n/address" ]; then
+						iface=${n##*/}
+						break
+					fi
+				done
+				[ -n "$iface" ] && break
+				sleep 0.02
+				i=$((i + 1))
+			done
+		fi
+
+		# Restore saved hardware MAC (ath12k cold-probe falls back to 00:03:7f:...)
+		if [ -n "$iface" ] && [ -r "/sys/class/net/$iface/address" ]; then
+			if [ -n "$MAC" ]; then
+				attempt=0
+				while [ "$attempt" -lt 5 ]; do
+					cur_mac=$(cat "/sys/class/net/$iface/address" 2>/dev/null | tr "A-Z" "a-z" || true)
+					[ "$cur_mac" = "$MAC" ] && break
+					was_up=0
+					if ip link show dev "$iface" 2>/dev/null | grep -q "<[^>]*UP[,>]"; then
+						was_up=1
+						ip link set dev "$iface" down 2>/dev/null || true
+					fi
+					ip link set dev "$iface" address "$MAC" 2>/dev/null || true
+					if [ "$was_up" -eq 1 ]; then
+						ip link set dev "$iface" up 2>/dev/null || true
+					fi
+					attempt=$((attempt + 1))
+					sleep 0.03
+				done
+			elif [ -x /usr/local/sbin/caihong-hardware-mac ]; then
+				/usr/local/sbin/caihong-hardware-mac >/dev/null 2>&1 || true
+			fi
+		fi
+	else
+		rm -f "$STATE_PCI"
+	fi
+fi
+
+# Phase 2: Single-channel fast reconnect to the last-used AP
+[ -r "$STATE_WIFI" ] || exit 0
 # shellcheck disable=SC1090
-. "$STATE"
+. "$STATE_WIFI"
 
 [ -n "${UUID:-}" ] || exit 0
 DEV=${DEV:-wlp1s0}
@@ -15,10 +97,10 @@ DEV=${DEV:-wlp1s0}
 [ "$(nmcli -t -f WIFI general status 2>/dev/null || true)" = "enabled" ] || exit 0
 [ "$(nmcli -g connection.autoconnect con show uuid "$UUID" 2>/dev/null || true)" = "yes" ] || exit 0
 
-# Wait up to 4s for NetworkManager to bring the Wi-Fi interface to disconnected
+# Wait up to 5s for NetworkManager to bring the Wi-Fi interface to disconnected
 i=0
-while [ "$i" -lt 80 ]; do
-	st=$(nmcli -t -f DEVICE,STATE dev status 2>/dev/null | awk -F: -v d="$DEV" '$1==d {print $2; exit}')
+while [ "$i" -lt 100 ]; do
+	st=$(nmcli -t -f DEVICE,STATE dev status 2>/dev/null | awk -F: -v d="$DEV" "\$1==d {print \$2; exit}")
 	case "$st" in
 		connected|connecting*) exit 0 ;;
 		disconnected) break ;;
@@ -27,7 +109,7 @@ while [ "$i" -lt 80 ]; do
 	i=$((i + 1))
 done
 
-st=$(nmcli -t -f DEVICE,STATE dev status 2>/dev/null | awk -F: -v d="$DEV" '$1==d {print $2; exit}')
+st=$(nmcli -t -f DEVICE,STATE dev status 2>/dev/null | awk -F: -v d="$DEV" "\$1==d {print \$2; exit}")
 [ "$st" = "disconnected" ] || exit 0
 
 SCAN_OUT=""
@@ -42,8 +124,8 @@ if [ -n "${FREQ:-}" ] && [ "$FREQ" -gt 2400 ] 2>/dev/null; then
 fi
 
 # Only force-connect if the previous AP was actually seen on this channel
-if [ -n "${BSSID:-}" ] && printf '%s\n' "$SCAN_OUT" | grep -iq "$BSSID"; then
-	st=$(nmcli -t -f DEVICE,STATE dev status 2>/dev/null | awk -F: -v d="$DEV" '$1==d {print $2; exit}')
+if [ -n "${BSSID:-}" ] && printf "%s\n" "$SCAN_OUT" | grep -iq "$BSSID"; then
+	st=$(nmcli -t -f DEVICE,STATE dev status 2>/dev/null | awk -F: -v d="$DEV" "\$1==d {print \$2; exit}")
 	if [ "$st" = "disconnected" ]; then
 		nmcli -w 6 connection up uuid "$UUID" >/dev/null 2>&1 || true
 	fi
