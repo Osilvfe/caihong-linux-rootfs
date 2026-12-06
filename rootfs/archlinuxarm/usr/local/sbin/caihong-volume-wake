@@ -9,6 +9,7 @@ import struct
 import subprocess
 import sys
 import time
+from gi.repository import Gio
 
 TARGET_NAMES = {"pmic_resin", "gpio-keys"}
 EV_KEY = 0x01
@@ -21,6 +22,7 @@ def _wayland_env():
     env = os.environ.copy()
     runtime = env.get("XDG_RUNTIME_DIR") or f"/run/user/{os.getuid()}"
     env["XDG_RUNTIME_DIR"] = runtime
+    env.setdefault("QT_QPA_PLATFORM", "wayland")
     disp = env.get("WAYLAND_DISPLAY", "")
     if disp and os.path.exists(os.path.join(runtime, disp)):
         return env
@@ -47,7 +49,8 @@ def find_input_devices():
 
 
 def is_display_off():
-    # Fast sysfs check (~0.25 ms) avoids spawning a Qt process on every volume press
+    # Fast sysfs check (~0.3 ms): check DRM DPMS plus backlight power/brightness
+    # because right after s2idle DRM DPMS can report On while backlight is still 0.
     found = False
     for path in glob.glob("/sys/class/drm/card*-DSI-*/dpms"):
         try:
@@ -57,57 +60,52 @@ def is_display_off():
                     return True
         except OSError:
             pass
-    if found:
-        return False
-
-    env = _wayland_env()
-    if env:
+    for path in glob.glob("/sys/class/backlight/*/bl_power"):
         try:
-            res = subprocess.run(
-                ["kscreen-doctor", "--dpms", "show"],
-                env=env,
-                capture_output=True,
-                text=True,
-                timeout=2,
-                check=False,
-            )
-            for line in res.stdout.lower().splitlines():
-                if "dpms mode for screen" in line and not line.strip().endswith(": on"):
+            with open(path, "r", encoding="utf-8") as f:
+                found = True
+                if f.read().strip() != "0":
                     return True
-        except (OSError, subprocess.SubprocessError):
+        except OSError:
             pass
-    return False
+    for path in glob.glob("/sys/class/backlight/*/brightness"):
+        try:
+            with open(path, "r", encoding="utf-8") as f:
+                found = True
+                if int(f.read().strip()) <= 0:
+                    return True
+        except (OSError, ValueError):
+            pass
+    return not found
 
 
-def wake_display():
-    env = _wayland_env()
-    if env:
-        subprocess.run(
-            ["kscreen-doctor", "--dpms", "on"],
-            env=env,
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-            timeout=2,
-            check=False,
-        )
-    subprocess.run(
-        [
-            "busctl",
-            "--user",
-            "call",
-            "org.kde.Solid.PowerManagement",
-            "/org/kde/Solid/PowerManagement",
-            "org.kde.Solid.PowerManagement",
-            "wakeup",
-        ],
-        stdout=subprocess.DEVNULL,
-        stderr=subprocess.DEVNULL,
-        timeout=2,
-        check=False,
-    )
-    if env and is_display_off():
-        time.sleep(0.25)
-        if is_display_off():
+def wake_display(bus_ref):
+    # Persistent Gio session bus call (~7 ms, zero subprocess forks) wakes DPMS
+    # and keeps PowerDevil state synced so the next Power press won't toggle off.
+    woke = False
+    for _ in range(2):
+        try:
+            if bus_ref[0] is None:
+                bus_ref[0] = Gio.bus_get_sync(Gio.BusType.SESSION, None)
+            bus_ref[0].call_sync(
+                "org.kde.Solid.PowerManagement",
+                "/org/kde/Solid/PowerManagement",
+                "org.kde.Solid.PowerManagement",
+                "wakeup",
+                None,
+                None,
+                Gio.DBusCallFlags.NONE,
+                1000,
+                None,
+            )
+            woke = True
+            break
+        except Exception:
+            bus_ref[0] = None
+
+    if not woke:
+        env = _wayland_env()
+        if env:
             subprocess.run(
                 ["kscreen-doctor", "--dpms", "on"],
                 env=env,
@@ -116,9 +114,38 @@ def wake_display():
                 timeout=2,
                 check=False,
             )
+        return
+
+    # Fallback only if display still hasn't started waking after 150 ms
+    time.sleep(0.15)
+    if is_display_off():
+        dpms_still_off = False
+        for path in glob.glob("/sys/class/drm/card*-DSI-*/dpms"):
+            try:
+                if open(path, encoding="utf-8").read().strip().lower() != "on":
+                    dpms_still_off = True
+            except OSError:
+                pass
+        if dpms_still_off:
+            env = _wayland_env()
+            if env:
+                subprocess.run(
+                    ["kscreen-doctor", "--dpms", "on"],
+                    env=env,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    timeout=2,
+                    check=False,
+                )
 
 
 def main():
+    bus_ref = [None]
+    try:
+        bus_ref[0] = Gio.bus_get_sync(Gio.BusType.SESSION, None)
+    except Exception:
+        bus_ref[0] = None
+
     while True:
         dev_map = find_input_devices()
         if not dev_map:
@@ -169,7 +196,7 @@ def main():
                                         f"caihong-volume-wake: key {code} on {fds[fd][1]} -> waking display",
                                         flush=True,
                                     )
-                                    wake_display()
+                                    wake_display(bus_ref)
                 if reopen:
                     break
         finally:
