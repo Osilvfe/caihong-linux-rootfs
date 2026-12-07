@@ -1,0 +1,21 @@
+--- a/.local/bin/padpro-touch-gestures
++++ b/.local/bin/padpro-touch-gestures
+@@ -74,7 +74,6 @@
+ 
+     # Edge zones generous enough to clear protective case lips (~7-8%)
+     edge_bottom = max_y * 0.92
+-    edge_top = max_y * 0.08
+     edge_right = max_x * 0.93
+ 
+     thresh_edge_y = max_y * 0.10
+@@ -171,10 +170,6 @@
+                                 run_shortcut("kwin", "Overview")
+                                 triggered = True
+                                 last_fire = now
+-                            elif sp[1] <= edge_top and dy > thresh_edge_y and abs(dy) > abs(dx) * 1.4:
+-                                run_shortcut("kwin", "Show Desktop")
+-                                triggered = True
+-                                last_fire = now
+                             elif sp[0] >= edge_right and dx < -thresh_edge_x and abs(dx) > abs(dy) * 1.4:
+                                 run_shortcut("org_kde_krunner_desktop", "_launch")
+                                 triggered = True
