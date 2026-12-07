@@ -1,8 +1,10 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-2.0-only
-"""Event-driven idle auto-suspend while sitting at the login greeter on battery.
+"""Event-driven greeter helper: idle auto-suspend plus display wake on input.
 
 Uses kernel select() with a single timeout (zero polling, 0% CPU while idle).
+Any input at the greeter lights the panel again, which the per-user
+caihong-volume-wake service cannot do because it only exists after login.
 Exits immediately as soon as an interactive user graphical session starts on seat0.
 """
 
@@ -15,6 +17,8 @@ import time
 
 IDLE_TIMEOUT_SEC = 180
 IGNORED_INPUT_SUBSTRINGS = ("headset jack", "hdmi", "dp ")
+GREETER_USER = "plasmalogin"
+GREETER_RUNTIME_DIR = "/run/user/962"
 
 
 def seat0_session_state():
@@ -74,6 +78,47 @@ def seat0_session_state():
         if sclass == "greeter":
             has_greeter = True
     return "greeter" if has_greeter else "none"
+
+
+def display_is_off():
+    """Return True when DPMS or the backlight is still off at the greeter."""
+    for path in glob.glob("/sys/class/drm/card*-DSI-*/dpms"):
+        try:
+            if open(path, encoding="utf-8").read().strip().lower() != "on":
+                return True
+        except OSError:
+            pass
+    for path in glob.glob("/sys/class/backlight/*/bl_power"):
+        try:
+            if open(path, encoding="utf-8").read().strip() != "0":
+                return True
+        except OSError:
+            pass
+    return False
+
+
+def wake_greeter_display():
+    """Ask the greeter's KWin for DPMS on; retry once for a slow panel."""
+    env = {
+        "XDG_RUNTIME_DIR": GREETER_RUNTIME_DIR,
+        "DBUS_SESSION_BUS_ADDRESS": f"unix:path={GREETER_RUNTIME_DIR}/bus",
+        "WAYLAND_DISPLAY": "wayland-0",
+        "QT_QPA_PLATFORM": "wayland",
+        "PATH": "/usr/local/sbin:/usr/local/bin:/usr/bin",
+    }
+    for _ in range(2):
+        subprocess.run(
+            ["setpriv", f"--reuid={GREETER_USER}", f"--regid={GREETER_USER}",
+             "--init-groups", "kscreen-doctor", "--dpms", "on"],
+            env=env,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=3,
+            check=False,
+        )
+        time.sleep(0.3)
+        if not display_is_off():
+            return
 
 
 def is_on_battery():
@@ -159,6 +204,12 @@ def main():
 
             if ready:
                 drain_fds(ready)
+                if display_is_off():
+                    print(
+                        "caihong-greeter-autosleep: input at greeter -> waking display",
+                        flush=True,
+                    )
+                    wake_greeter_display()
                 # Brief debounce so burst touch/key events coalesce into one wakeup
                 time.sleep(1)
                 drain_fds(fds)

@@ -1,5 +1,5 @@
 [Unit]
-Description=Idle s2idle auto-suspend while waiting at login greeter on battery
+Description=Greeter idle auto-suspend and display wake on input
 After=systemd-logind.service plasmalogin.service
 
 [Service]
