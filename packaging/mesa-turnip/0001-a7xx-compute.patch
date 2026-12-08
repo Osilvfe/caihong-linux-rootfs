@@ -1,0 +1,149 @@
+--- a/src/compiler/nir/nir_opt_sink.c
++++ b/src/compiler/nir/nir_opt_sink.c
+@@ -171,7 +171,8 @@
+           intrin->intrinsic == nir_intrinsic_load_global_pan ||
+           intrin->intrinsic == nir_intrinsic_load_ubo ||
+           intrin->intrinsic == nir_intrinsic_load_ubo_uniform_block_intel ||
+-          intrin->intrinsic == nir_intrinsic_load_ssbo) {
++          intrin->intrinsic == nir_intrinsic_load_ssbo ||
++          intrin->intrinsic == nir_intrinsic_load_ssbo_ir3) {
+          if (intrin->def.divergent) {
+             if (options & nir_move_only_convergent)
+                return false;
+@@ -257,6 +258,7 @@
+          return options & nir_move_load_ubo;
+ 
+       case nir_intrinsic_load_ssbo:
++      case nir_intrinsic_load_ssbo_ir3:
+       case nir_intrinsic_load_ssbo_intel:
+       case nir_intrinsic_load_ssbo_uniform_block_intel:
+       case nir_intrinsic_load_global_bounded:
+--- a/src/freedreno/ir3/ir3_compiler.h
++++ b/src/freedreno/ir3/ir3_compiler.h
+@@ -321,6 +321,9 @@
+    IR3_DBG_RAMSGS = BITFIELD_BIT(23),
+    IR3_DBG_NOALIASTEX = BITFIELD_BIT(24),
+    IR3_DBG_NOALIASRT = BITFIELD_BIT(25),
++   IR3_DBG_CS_BRANCH_SINK = BITFIELD_BIT(26),
++   IR3_DBG_CS_LOOP_LDIB = BITFIELD_BIT(27),
++   IR3_DBG_CS_BYTE_ISAM = BITFIELD_BIT(28),
+ };
+ 
+ extern enum ir3_shader_debug ir3_shader_debug;
+--- a/src/freedreno/ir3/ir3_compiler.c
++++ b/src/freedreno/ir3/ir3_compiler.c
+@@ -40,6 +40,9 @@
+    {"noaliasrt",  IR3_DBG_NOALIASRT,  "Don't use alias.rt"},
+    {"asmroundtrip", IR3_DBG_ASM_ROUNDTRIP, "Disassemble, reassemble and compare every shader"},
+    {"thread64",   IR3_DBG_THREAD64,   "Prefer 64-thread wave size (when available)"},
++   {"cs_branch_sink", IR3_DBG_CS_BRANCH_SINK, "Keep expensive A7xx compute branches and sink readonly SSBO loads"},
++   {"cs_loop_ldib", IR3_DBG_CS_LOOP_LDIB, "Use memory-pipe loads for divergent two-component SSBO reads in A7xx compute loops"},
++   {"cs_byte_isam", IR3_DBG_CS_BYTE_ISAM, "Use typed sampler loads for readonly byte SSBOs in A7xx compute loops"},
+ #if MESA_DEBUG
+    /* MESA_DEBUG-only options: */
+    {"schedmsgs",  IR3_DBG_SCHEDMSGS,  "Enable scheduler debug messages"},
+--- a/src/freedreno/ir3/ir3_nir.c
++++ b/src/freedreno/ir3/ir3_nir.c
+@@ -309,6 +309,10 @@
+                          (s->options->lower_flrp32 ? 32 : 0) |
+                          (s->options->lower_flrp64 ? 64 : 0);
+ 
++   const bool keep_compute_branches =
++      compiler->gen == 7 && s->info.stage == MESA_SHADER_COMPUTE &&
++      (ir3_shader_debug & IR3_DBG_CS_BRANCH_SINK);
++
+    do {
+       progress = false;
+ 
+@@ -337,8 +341,8 @@
+          progress |= OPT(s, nir_opt_gcm, false);
+       nir_opt_peephole_select_options peephole_select_options = {
+          .limit = 16,
+-         .indirect_load_ok = true,
+-         .expensive_alu_ok = true,
++         .indirect_load_ok = !keep_compute_branches,
++         .expensive_alu_ok = !keep_compute_branches,
+       };
+       progress |= OPT(s, nir_opt_peephole_select, &peephole_select_options);
+       progress |= OPT(s, nir_opt_intrinsics);
+@@ -1804,7 +1808,12 @@
+       OPT(s, nir_opt_cse);
+    }
+ 
+-   OPT(s, nir_opt_sink, nir_move_const_undef);
++   nir_move_options sink_flags = nir_move_const_undef;
++   if (so->compiler->gen == 7 && s->info.stage == MESA_SHADER_COMPUTE &&
++       (ir3_shader_debug & IR3_DBG_CS_BRANCH_SINK))
++      sink_flags |= nir_move_load_ssbo | nir_move_only_divergent;
++
++   OPT(s, nir_opt_sink, sink_flags);
+ 
+    if (ir3_shader_debug & IR3_DBG_DISASM) {
+       mesa_logi("----------------------");
+--- a/src/freedreno/ir3/ir3_compiler_nir.c
++++ b/src/freedreno/ir3/ir3_compiler_nir.c
+@@ -1952,9 +1952,12 @@
+    }
+ 
+    unsigned num_components = intr->def.num_components;
++   /* An R8 SSBO descriptor still writes a half-register through ISAM. */
++   bool byte_ssbo = intr->intrinsic == nir_intrinsic_load_ssbo_ir3 &&
++                    intr->def.bit_size == 8;
++   type_t type = byte_ssbo ? TYPE_U16 : utype_for_size(intr->def.bit_size);
+    struct ir3_instruction *sam =
+-      emit_sam(ctx, OPC_ISAM, info, utype_for_size(intr->def.bit_size),
+-               MASK(num_components), coords, src1);
++      emit_sam(ctx, OPC_ISAM, info, type, MASK(num_components), coords, src1);
+ 
+    ir3_handle_nonuniform(sam, intr);
+ 
+@@ -1985,7 +1988,37 @@
+     * available.
+     * Note: isam also can't handle 8-bit loads.
+     */
+-   if (!(nir_intrinsic_access(intr) & ACCESS_CAN_REORDER) ||
++   /* Compare memory-pipe and sampler-pipe loads in A7xx compute loops. */
++   bool loop_ssbo_on_memory_pipe =
++      ctx->compiler->gen == 7 && ctx->so->type == MESA_SHADER_COMPUTE &&
++      ctx->loop_depth > 0 && intr->def.divergent &&
++      intr->def.num_components == 2 && intr->def.bit_size == 32 &&
++      (ir3_shader_debug & IR3_DBG_CS_LOOP_LDIB);
++
++   if ((ir3_shader_debug & IR3_DBG_CS_BYTE_ISAM) &&
++       ctx->compiler->gen == 7 && ctx->compiler->has_isam_ssbo &&
++       ctx->compiler->options.storage_8bit &&
++       ctx->so->type == MESA_SHADER_COMPUTE && ctx->loop_depth > 0 &&
++       intr->def.num_components == 1 && intr->def.bit_size == 8 &&
++       (nir_intrinsic_access(intr) & ACCESS_CAN_REORDER)) {
++      struct ir3_builder *b = &ctx->build;
++      struct ir3_instruction *offset = ir3_get_src(ctx, &intr->src[2])[0];
++      unsigned base = nir_intrinsic_base(intr);
++
++      /* Scalar ISAM has no immediate offset. Fold it into the coordinate
++       * instead of dropping the constant part of the byte address.
++       */
++      if (base)
++         offset = ir3_ADD_U(b, offset, 0, create_immed(b, base), 0);
++
++      struct ir3_instruction *coords =
++         ir3_collect(b, offset, create_immed(b, 0));
++      emit_readonly_load_uav(ctx, intr, &intr->src[0], coords, 0, true, dst);
++      return;
++   }
++
++   if (loop_ssbo_on_memory_pipe ||
++       !(nir_intrinsic_access(intr) & ACCESS_CAN_REORDER) ||
+        (intr->def.num_components > 1 && !ctx->compiler->info->props.has_isam_v) ||
+        (ctx->compiler->options.storage_8bit && intr->def.bit_size == 8) ||
+        !ctx->compiler->has_isam_ssbo ||
+--- a/src/freedreno/vulkan/tu_device.cc
++++ b/src/freedreno/vulkan/tu_device.cc
+@@ -1266,7 +1266,7 @@
+       props->maxComputeWorkGroupCount[1] =
+       props->maxComputeWorkGroupCount[2] = 65535;
+    props->maxComputeWorkGroupInvocations =
+-      tu_subgroup_size(pdevice) * pdevice->info->max_waves;
++      MIN2(1024, tu_subgroup_size(pdevice) * pdevice->info->max_waves);
+    props->maxComputeWorkGroupSize[0] =
+       props->maxComputeWorkGroupSize[1] =
+       props->maxComputeWorkGroupSize[2] =
