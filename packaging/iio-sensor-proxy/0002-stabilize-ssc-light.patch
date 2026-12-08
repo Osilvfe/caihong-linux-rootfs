@@ -1,0 +1,81 @@
+--- a/src/drv-ssc-light.c
++++ b/src/drv-ssc-light.c
+@@ -21,6 +21,10 @@
+ typedef struct DrvData {
+ 	SSCSensorLight *sensor;
+ 	gulong measurement_id;
++	guint settle_id;
++	gboolean has_reading;
++	gfloat reported_lux;
++	gfloat pending_lux;
+ } DrvData;
+ 
+ static gboolean
+@@ -44,15 +48,39 @@
+ 	return TRUE;
+ }
+ 
+-static void
+-measurement_cb (SSCSensorLight *sensor, gfloat intensity, gpointer user_data)
++static gboolean
++report_pending_lux (gpointer user_data)
+ {
+ 	SensorDevice *sensor_device = user_data;
++	DrvData *drv_data = sensor_device->priv;
+ 	LightReadings readings;
+ 
+-	readings.level = intensity;
++	drv_data->settle_id = 0;
++	drv_data->has_reading = TRUE;
++	drv_data->reported_lux = drv_data->pending_lux;
++	readings.level = drv_data->reported_lux;
+ 	readings.uses_lux = TRUE;
+-	sensor_device->callback_func (sensor_device, (gpointer) &readings, sensor_device->user_data);
++	sensor_device->callback_func (sensor_device, &readings, sensor_device->user_data);
++	return G_SOURCE_REMOVE;
++}
++
++static void
++measurement_cb (SSCSensorLight *sensor, gfloat intensity, gpointer user_data)
++{
++	SensorDevice *sensor_device = user_data;
++	DrvData *drv_data = sensor_device->priv;
++	gfloat noise_band = MAX (0.35f, drv_data->reported_lux * 0.10f);
++
++	drv_data->pending_lux = intensity;
++	if (!drv_data->has_reading) {
++		/* Complete ClaimLight immediately with the first real measurement. */
++		report_pending_lux (sensor_device);
++	} else if (ABS (intensity - drv_data->reported_lux) < noise_band) {
++		g_clear_handle_id (&drv_data->settle_id, g_source_remove);
++	} else if (!drv_data->settle_id) {
++		/* Ignore brief spikes and report sustained changes within 500 ms. */
++		drv_data->settle_id = g_timeout_add (500, report_pending_lux, sensor_device);
++	}
+ }
+ 
+ static SensorDevice *
+@@ -85,6 +113,7 @@
+ 	if (state) {
+ 		if (drv_data->measurement_id)
+ 			return;
++		drv_data->has_reading = FALSE;
+ 		/* Start listening for measurements */
+ 		drv_data->measurement_id = g_signal_connect (drv_data->sensor,
+ 					                     "measurement",
+@@ -97,6 +126,7 @@
+ 		if (!drv_data->measurement_id)
+ 			return;
+ 
++		g_clear_handle_id (&drv_data->settle_id, g_source_remove);
+ 		/* Stop listening for measurements */
+ 		g_clear_signal_handler (&drv_data->measurement_id, drv_data->sensor);
+ 
+@@ -112,6 +142,7 @@
+ 	g_autoptr(GError) error = NULL;
+ 	DrvData *drv_data = (DrvData *) sensor_device->priv;
+ 
++	g_clear_handle_id (&drv_data->settle_id, g_source_remove);
+ 	g_clear_object (&drv_data->sensor);
+ 	g_clear_pointer (&sensor_device->priv, g_free);
+ 	g_free (sensor_device);

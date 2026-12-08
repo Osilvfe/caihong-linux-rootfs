@@ -1,0 +1,10 @@
+[Unit]
+Description=Recompress cold ZRAM pages with secondary zstd algorithm
+After=caihong-zram.service
+Requires=caihong-zram.service
+
+[Service]
+Type=oneshot
+Nice=19
+IOSchedulingClass=idle
+ExecStart=/usr/local/sbin/caihong-zram-recompress

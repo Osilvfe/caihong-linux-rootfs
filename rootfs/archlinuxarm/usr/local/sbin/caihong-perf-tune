@@ -1,0 +1,99 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: GPL-2.0-only
+# Copyright (c) 2026 Osilvfe <osilvfe@gmail.com>
+set -Eeuo pipefail
+CDPATH=
+
+if (( EUID != 0 )); then
+	echo "caihong-perf-tune must be run as root" >&2
+	exit 1
+fi
+
+write_if_exists()
+{
+	local value=$1
+	local path=$2
+	if [[ -w $path ]]; then
+		printf '%s\n' "$value" > "$path" 2>/dev/null || true
+	fi
+}
+
+pin_irq()
+{
+	local target=$1
+	local cpu=$2
+	local irq
+	[[ -r /proc/interrupts ]] || return 0
+	while IFS= read -r irq; do
+		[[ -n $irq ]] || continue
+		write_if_exists "$cpu" "/proc/irq/$irq/smp_affinity_list"
+	done < <(
+		awk -v target="$target" \
+			'$NF == target && $1 ~ /^[0-9]+:$/ { sub(/:$/, "", $1); print $1 }' \
+			/proc/interrupts
+	)
+}
+
+# Keep CPU clocks and boost stock (managed by kernel schedutil and
+# power-profiles-daemon); do not enable CPU boost or overclocking.
+
+# Use the timer-events-oriented (TEO) cpuidle governor for ARM64 idle selection.
+write_if_exists teo /sys/devices/system/cpu/cpuidle/current_governor
+
+# Allow UFS devfreq scaling down to 100 MHz with clkscale enabled, widen clock
+# gating idle delay to 250 ms, and disable Auto-Hibern8 if writable.
+write_if_exists 100000000 /sys/class/devfreq/1d84000.ufshc/min_freq
+write_if_exists 1 /sys/devices/platform/soc@0/1d84000.ufshc/clkscale_enable
+write_if_exists 250 /sys/devices/platform/soc@0/1d84000.ufshc/clkgate_delay_ms
+write_if_exists 0 /sys/devices/platform/soc@0/1d84000.ufshc/auto_hibern8
+
+# Set Adreno GPU min_freq to 231 MHz with 20 ms devfreq polling to balance
+# idle power and smooth compositing.
+write_if_exists 231000000 /sys/class/devfreq/3d00000.gpu/min_freq
+write_if_exists 20 /sys/class/devfreq/3d00000.gpu/polling_interval
+
+# Constrain Transparent Huge Pages to madvise and defer background compaction.
+write_if_exists madvise /sys/kernel/mm/transparent_hugepage/enabled
+write_if_exists defer+madvise /sys/kernel/mm/transparent_hugepage/defrag
+write_if_exists 0 /sys/kernel/mm/transparent_hugepage/khugepaged/defrag
+
+# Extend ext4 journal commit interval and enable lazy timestamp updates on /.
+root_fstype=$(awk '$2 == "/" && $3 != "rootfs" { print $3; exit }' /proc/mounts 2>/dev/null || true)
+root_opts=$(awk '$2 == "/" && $3 != "rootfs" { print $4; exit }' /proc/mounts 2>/dev/null || true)
+if [[ $root_fstype == ext4 ]] && {
+	[[ ,$root_opts, != *,commit=60,* ]] ||
+	[[ ,$root_opts, != *,lazytime,* ]]
+}; then
+	mount -o remount,commit=60,lazytime / 2>/dev/null || true
+fi
+
+# Offload high-frequency hardware IRQs from slow Cortex-A520 CPU0.
+irq_map=(
+	"ufshcd:2"
+	"gpu-irq:3"
+	"gpi-dma:4"
+	"apps_rsc:5"
+	"988000.i2c:1"
+	"qcom_geni_serial_uart1:1"
+)
+for entry in "${irq_map[@]}"; do
+	pin_irq "${entry%%:*}" "${entry#*:}"
+done
+
+# Enforce UFS 3.1 (1d84000.ufshc) block queue settings directly, since udev
+# may run before SCSI queue/scheduler settles and leave mq-deadline active.
+for blk in /sys/block/sd*; do
+	[ -e "$blk/device" ] || continue
+	case "$(readlink -f "$blk/device")" in
+		*1d84000.ufshc*)
+			write_if_exists none "$blk/queue/scheduler"
+			write_if_exists 256 "$blk/queue/read_ahead_kb"
+			write_if_exists 2 "$blk/queue/rq_affinity"
+			;;
+	esac
+done
+
+# Prefer s2idle for Qualcomm CXSD/DDR power collapse and clean display resume.
+if [ -w /sys/power/mem_sleep ] && grep -qw s2idle /sys/power/mem_sleep; then
+    echo s2idle > /sys/power/mem_sleep 2>/dev/null || true
+fi

@@ -1,0 +1,7 @@
+# SPDX-License-Identifier: GPL-2.0-only
+# Copyright (c) 2026 Osilvfe <osilvfe@gmail.com>
+
+# Tune the SM8650 UFS controller (1d84000.ufshc) block queues for flash I/O.
+# Note: queue/scheduler is set to "none" by caihong-perf-tune.service because
+# udev early add/change events hit EBUSY while the UFS queue is initializing.
+ACTION=="add|change", SUBSYSTEM=="block", KERNEL=="sd[a-z]", KERNELS=="1d84000.ufshc", ATTR{queue/read_ahead_kb}="256", ATTR{queue/rq_affinity}="2"

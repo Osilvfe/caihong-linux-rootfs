@@ -1,0 +1,11 @@
+[Unit]
+Description=Greeter idle auto-suspend and display wake on input
+After=systemd-logind.service plasmalogin.service
+
+[Service]
+Type=simple
+ExecStart=/usr/local/sbin/caihong-greeter-autosleep
+Nice=10
+
+[Install]
+WantedBy=multi-user.target

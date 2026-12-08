@@ -8,6 +8,7 @@ from pathlib import Path
 import re
 import select
 import signal
+import socket
 import struct
 import threading
 import time
@@ -243,6 +244,8 @@ class Service:
         self.companion = KeyboardCompanion(paths, bluez)
         self.suspended = False
         self.retry_after = 0
+        self.retry_source = None
+        self.recheck_source = None
         self.error = None
         self.preferences = paths.path('/var/lib/caihong-keyboard/preferences.json')
         self.media_keys = False
@@ -252,16 +255,40 @@ class Service:
                 raise ValueError('invalid keyboard preferences')
             self.media_keys = data['media_keys']
 
+    def schedule_recheck(self, delay_ms=200):
+        from gi.repository import GLib
+        if self.recheck_source is not None:
+            return
+        def _fire():
+            self.recheck_source = None
+            self.monitor()
+            return False
+        self.recheck_source = GLib.timeout_add(max(50, int(delay_ms)), _fire)
+
+    def schedule_retry(self, delay_ms):
+        from gi.repository import GLib
+        if self.retry_source is not None:
+            return
+        def _fire():
+            self.retry_source = None
+            self.monitor()
+            return False
+        self.retry_source = GLib.timeout_add(max(200, int(delay_ms)), _fire)
+
     def monitor(self):
         try:
             pogo = pogo_node(self.paths)
             attached = pogo and number(pogo / 'attached') == 1
-            if self.suspended or attached or len(keyboard_nodes(self.paths)) != 1:
-                self.companion.stop()
-                return True
-            if self.companion.running() or time.monotonic() < self.retry_after:
-                return True
             nodes = keyboard_nodes(self.paths)
+            if self.suspended or attached or len(nodes) != 1:
+                self.companion.stop()
+                return False
+            if self.companion.running():
+                return False
+            now = time.monotonic()
+            if now < self.retry_after:
+                self.schedule_retry(int((self.retry_after - now) * 1000) + 100)
+                return False
             (nodes[0]['controls'] / 'media_keys').write_text(str(int(self.media_keys)) + '\n')
             self.companion.start()
             self.error = None
@@ -272,7 +299,8 @@ class Service:
                 logging.warning('keyboard backend: %s', message)
             self.error = message
             self.retry_after = time.monotonic() + 5
-        return True
+            self.schedule_retry(5100)
+        return False
 
     def set_media_keys(self, enabled):
         if type(enabled) is not bool:
@@ -315,6 +343,7 @@ class Service:
             self.companion.stop()
         else:
             self.retry_after = 0
+            self.schedule_recheck(250)
 
     def run(self):
         from gi.repository import Gio, GLib
@@ -352,14 +381,63 @@ class Service:
         subscription = bus.signal_subscribe('org.freedesktop.login1', 'org.freedesktop.login1.Manager',
                                             'PrepareForSleep', '/org/freedesktop/login1', None,
                                             Gio.DBusSignalFlags.NONE, self.sleep_changed, None)
-        timer = GLib.timeout_add(1000, self.monitor)
+
+        def on_bluez_signal(*_args):
+            self.schedule_recheck(250)
+
+        bluez_subs = [
+            bus.signal_subscribe('org.bluez', 'org.freedesktop.DBus.ObjectManager',
+                                 'InterfacesAdded', None, None,
+                                 Gio.DBusSignalFlags.NONE, on_bluez_signal, None),
+            bus.signal_subscribe('org.bluez', 'org.freedesktop.DBus.ObjectManager',
+                                 'InterfacesRemoved', None, None,
+                                 Gio.DBusSignalFlags.NONE, on_bluez_signal, None),
+            bus.signal_subscribe('org.bluez', 'org.freedesktop.DBus.Properties',
+                                 'PropertiesChanged', None, 'org.bluez.Device1',
+                                 Gio.DBusSignalFlags.NONE, on_bluez_signal, None),
+        ]
+
+        uevent_sock = None
+        uevent_watch = None
+        fallback_timer = None
+        try:
+            uevent_sock = socket.socket(socket.AF_NETLINK, socket.SOCK_DGRAM | socket.SOCK_NONBLOCK,
+                                        15)
+            uevent_sock.bind((0, 1))
+
+            def on_uevent(_fd, _cond):
+                try:
+                    while True:
+                        raw = uevent_sock.recv(8192)
+                        if b'SUBSYSTEM=input\0' in raw or b'SUBSYSTEM=serial\0' in raw or b'SUBSYSTEM=hid\0' in raw:
+                            self.schedule_recheck(150)
+                except BlockingIOError:
+                    pass
+                return True
+
+            uevent_watch = GLib.io_add_watch(uevent_sock.fileno(), GLib.IO_IN, on_uevent)
+        except OSError as error:
+            logging.warning('uevent netlink unavailable (%s); falling back to 5s poll', error)
+            fallback_timer = GLib.timeout_add(5000, lambda: (self.monitor(), True)[1])
+
         signal.signal(signal.SIGTERM, lambda *arguments: loop.quit())
         signal.signal(signal.SIGINT, lambda *arguments: loop.quit())
         try:
             self.monitor()
             loop.run()
         finally:
-            GLib.source_remove(timer)
+            if self.recheck_source is not None:
+                GLib.source_remove(self.recheck_source)
+            if self.retry_source is not None:
+                GLib.source_remove(self.retry_source)
+            if uevent_watch is not None:
+                GLib.source_remove(uevent_watch)
+            if uevent_sock is not None:
+                uevent_sock.close()
+            if fallback_timer is not None:
+                GLib.source_remove(fallback_timer)
+            for sub in bluez_subs:
+                bus.signal_unsubscribe(sub)
             bus.signal_unsubscribe(subscription)
             self.companion.stop()
             bus.unregister_object(registration)

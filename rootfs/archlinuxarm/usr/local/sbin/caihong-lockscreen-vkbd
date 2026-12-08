@@ -1,0 +1,120 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-2.0-only
+"""Switch KWin Wayland InputMethod to plasma-keyboard while locked, restore on unlock."""
+
+import signal
+import subprocess
+import sys
+from gi.repository import Gio, GLib
+
+PLASMA_KB_DESKTOP = "/usr/share/applications/org.kde.plasma.keyboard.desktop"
+
+
+def read_input_method():
+    res = subprocess.run(
+        ["kreadconfig6", "--file", "kwinrc", "--group", "Wayland", "--key", "InputMethod"],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    return res.stdout.strip()
+
+
+def apply_input_method(bus, desktop):
+    subprocess.run(
+        [
+            "kwriteconfig6",
+            "--file",
+            "kwinrc",
+            "--group",
+            "Wayland",
+            "--key",
+            "InputMethod",
+            "--type",
+            "path",
+            desktop,
+        ],
+        check=False,
+    )
+    bus.emit_signal(
+        None,
+        "/kwinrc",
+        "org.kde.kconfig.notify",
+        "ConfigChanged",
+        GLib.Variant("(a{saay})", ({"Wayland": [b"InputMethod"]},)),
+    )
+    bus.flush_sync(None)
+    bus.call_sync(
+        "org.kde.KWin",
+        "/KWin",
+        "org.kde.KWin",
+        "reconfigure",
+        None,
+        None,
+        Gio.DBusCallFlags.NO_AUTO_START,
+        1000,
+        None,
+    )
+
+
+def main():
+    bus = Gio.bus_get_sync(Gio.BusType.SESSION, None)
+    state = {"saved": None, "swapped": False}
+
+    def on_lock():
+        if state["swapped"]:
+            return
+        cur = read_input_method()
+        if cur == PLASMA_KB_DESKTOP:
+            return
+        state["saved"] = cur
+        state["swapped"] = True
+        print(f"caihong-lockscreen-vkbd: lock -> plasma-keyboard (saved={cur})", flush=True)
+        try:
+            apply_input_method(bus, PLASMA_KB_DESKTOP)
+        except Exception as exc:
+            print(f"caihong-lockscreen-vkbd: lock switch failed: {exc}", file=sys.stderr, flush=True)
+
+    def on_unlock():
+        if not state["swapped"]:
+            return
+        target = state["saved"] or ""
+        state["swapped"] = False
+        state["saved"] = None
+        print(f"caihong-lockscreen-vkbd: unlock -> restore {target}", flush=True)
+        try:
+            apply_input_method(bus, target)
+        except Exception as exc:
+            print(f"caihong-lockscreen-vkbd: unlock restore failed: {exc}", file=sys.stderr, flush=True)
+
+    def on_active_changed(_conn, _sender, _path, _iface, _signal, params):
+        active = bool(params.unpack()[0])
+        if active:
+            on_lock()
+        else:
+            on_unlock()
+
+    bus.signal_subscribe(
+        None,
+        "org.freedesktop.ScreenSaver",
+        "ActiveChanged",
+        "/ScreenSaver",
+        None,
+        Gio.DBusSignalFlags.NONE,
+        on_active_changed,
+    )
+
+    loop = GLib.MainLoop()
+
+    def handle_stop(*_args):
+        on_unlock()
+        loop.quit()
+
+    signal.signal(signal.SIGTERM, handle_stop)
+    signal.signal(signal.SIGINT, handle_stop)
+    print("caihong-lockscreen-vkbd: watching org.freedesktop.ScreenSaver.ActiveChanged", flush=True)
+    loop.run()
+
+
+if __name__ == "__main__":
+    main()

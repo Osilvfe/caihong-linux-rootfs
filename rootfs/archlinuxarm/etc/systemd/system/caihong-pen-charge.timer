@@ -3,8 +3,8 @@ Description=Periodic automatic Caihong pen charging attempts
 
 [Timer]
 OnBootSec=45s
-OnUnitInactiveSec=45s
-AccuracySec=5s
+OnUnitInactiveSec=90s
+AccuracySec=10s
 Unit=caihong-pen-charge.service
 
 [Install]

@@ -1,0 +1,13 @@
+[Unit]
+Description=Wake KDE Plasma Wayland display on hardware volume button press
+After=plasma-kwin_wayland.service plasma-powerdevil.service
+PartOf=graphical-session.target
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/python3 /usr/local/sbin/caihong-volume-wake
+Restart=on-failure
+RestartSec=2
+
+[Install]
+WantedBy=graphical-session.target
