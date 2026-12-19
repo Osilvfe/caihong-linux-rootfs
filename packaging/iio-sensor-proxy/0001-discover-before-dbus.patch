@@ -1,0 +1,86 @@
+--- a/src/iio-sensor-proxy.c
++++ b/src/iio-sensor-proxy.c
+@@ -723,38 +723,14 @@
+     };
+ 	guint i;
+ 
+-	g_dbus_connection_register_object (connection,
+-					   SENSOR_PROXY_DBUS_PATH,
+-					   data->introspection_data->interfaces[0],
+-					   &interface_vtable,
+-					   data,
+-					   NULL,
+-					   NULL);
+-
+-	g_dbus_connection_register_object (connection,
+-					   SENSOR_PROXY_COMPASS_DBUS_PATH,
+-					   data->introspection_data->interfaces[1],
+-					   &compass_interface_vtable,
+-					   data,
+-					   NULL,
+-					   NULL);
+-
+-	/* Initialize DBus clients hash table before DBus is fully exposed */
++	/* Initialize sensor state before exporting the D-Bus objects. SSC
++	 * opens can dispatch D-Bus callbacks while waiting for a reply. */
+ 	data->client = g_udev_client_new (subsystems);
+ 
+ 	for (guint i = 0; i < NUM_SENSOR_TYPES; i++)
+ 		data->clients[i] = create_clients_hash_table ();
+ 
+ 	data->connection = g_object_ref (connection);
+-}
+-
+-static void
+-name_acquired_handler (GDBusConnection *connection,
+-		       const gchar     *name,
+-		       gpointer         user_data)
+-{
+-	SensorData *data = user_data;
+-	guint i;
+ 
+ 	if (!find_sensors (data->client, data))
+ 		goto bail;
+@@ -784,8 +760,22 @@
+ 	if (!any_sensors_left (data))
+ 		goto bail;
+ 
+-	send_dbus_event (data, PROP_ALL);
+-	send_dbus_event (data, PROP_ALL_COMPASS);
++	g_dbus_connection_register_object (connection,
++					   SENSOR_PROXY_DBUS_PATH,
++					   data->introspection_data->interfaces[0],
++					   &interface_vtable,
++					   data,
++					   NULL,
++					   NULL);
++
++	g_dbus_connection_register_object (connection,
++					   SENSOR_PROXY_COMPASS_DBUS_PATH,
++					   data->introspection_data->interfaces[1],
++					   &compass_interface_vtable,
++					   data,
++					   NULL,
++					   NULL);
++
+ 	return;
+ 
+ bail:
+@@ -794,6 +784,17 @@
+ 	g_main_loop_quit (data->loop);
+ }
+ 
++static void
++name_acquired_handler (GDBusConnection *connection,
++		       const gchar     *name,
++		       gpointer         user_data)
++{
++	SensorData *data = user_data;
++
++	send_dbus_event (data, PROP_ALL);
++	send_dbus_event (data, PROP_ALL_COMPASS);
++}
++
+ static gboolean
+ setup_dbus (SensorData *data,
+ 	    gboolean    replace)
