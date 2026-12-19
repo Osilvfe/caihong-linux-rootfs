@@ -103,12 +103,15 @@ PlasmoidItem {
         }
     }
 
-    // Reconcile with the hardware only when idle; user actions always win.
+    // Reconcile once at startup, on popup open, and periodically only while
+    // the popup is open or the torch is lit (zero background polling when idle).
+    Component.onCompleted: root.refresh()
+
     Timer {
         interval: 15000
-        running: true
+        running: root.expanded || root.lit
         repeat: true
-        triggeredOnStart: true
+        triggeredOnStart: false
         onTriggered: root.refresh()
     }
 
