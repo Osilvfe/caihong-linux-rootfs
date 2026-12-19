@@ -1,0 +1,15 @@
+# SPDX-License-Identifier: GPL-2.0-only
+# Copyright (c) 2026 Osilvfe <osilvfe@gmail.com>
+
+[Unit]
+Description=Caihong performance, power, and IRQ affinity tuning
+After=local-fs.target systemd-modules-load.service systemd-udevd.service systemd-udev-trigger.service
+ConditionFileIsExecutable=/usr/local/sbin/caihong-perf-tune
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/local/sbin/caihong-perf-tune
+
+[Install]
+WantedBy=multi-user.target
