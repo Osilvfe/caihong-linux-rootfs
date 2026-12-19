@@ -1,0 +1,246 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-2.0-only
+"""Switch KWin Wayland InputMethod to plasma-keyboard while locked, restore on unlock.
+
+Lifecycle handling:
+- queries org.freedesktop.ScreenSaver.GetActive on startup so a service restart
+  while the screen is already locked still swaps to plasma-keyboard;
+- persists the previous InputMethod in the user runtime directory so a restart
+  while locked keeps the value to restore on unlock;
+- restores a leftover saved value when starting while unlocked;
+- derives HOME, XDG_RUNTIME_DIR, session bus and Wayland socket from the
+  current UID when the user-session environment is incomplete.
+"""
+
+import glob
+import os
+import pwd
+import signal
+import stat
+import subprocess
+import sys
+from gi.repository import Gio, GLib
+
+PLASMA_KB_DESKTOP = "/usr/share/applications/org.kde.plasma.keyboard.desktop"
+STATE_NAME = "caihong-lockscreen-vkbd.state"
+
+
+def ensure_session_env():
+    uid = os.getuid()
+    try:
+        entry = pwd.getpwuid(uid)
+        home = entry.pw_dir
+        user = entry.pw_name
+    except KeyError:
+        home = os.environ.get("HOME") or "/"
+        user = str(uid)
+    runtime = os.environ.get("XDG_RUNTIME_DIR") or f"/run/user/{uid}"
+    if not os.environ.get("XDG_RUNTIME_DIR"):
+        os.environ["XDG_RUNTIME_DIR"] = runtime
+    if not os.environ.get("HOME"):
+        os.environ["HOME"] = home
+    if not os.environ.get("USER"):
+        os.environ["USER"] = user
+    if not os.environ.get("LOGNAME"):
+        os.environ["LOGNAME"] = user
+    if not os.environ.get("DBUS_SESSION_BUS_ADDRESS"):
+        os.environ["DBUS_SESSION_BUS_ADDRESS"] = f"unix:path={runtime}/bus"
+    if not os.environ.get("WAYLAND_DISPLAY"):
+        for sock in sorted(glob.glob(os.path.join(runtime, "wayland-*"))):
+            if sock.endswith(".lock"):
+                continue
+            try:
+                if stat.S_ISSOCK(os.stat(sock).st_mode):
+                    os.environ["WAYLAND_DISPLAY"] = os.path.basename(sock)
+                    break
+            except OSError:
+                continue
+
+
+def state_path():
+    runtime = os.environ.get("XDG_RUNTIME_DIR") or f"/run/user/{os.getuid()}"
+    return os.path.join(runtime, STATE_NAME)
+
+
+def read_saved():
+    try:
+        with open(state_path(), encoding="utf-8") as f:
+            return f.read().rstrip("\n")
+    except OSError:
+        return None
+
+
+def write_saved(value):
+    path = state_path()
+    tmp = f"{path}.{os.getpid()}"
+    try:
+        with open(tmp, "w", encoding="utf-8") as f:
+            f.write(f"{value}\n")
+        os.replace(tmp, path)
+    except OSError as exc:
+        print(f"caihong-lockscreen-vkbd: warning: cannot save InputMethod: {exc}", file=sys.stderr, flush=True)
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+
+
+def clear_saved():
+    try:
+        os.unlink(state_path())
+    except OSError:
+        pass
+
+
+def read_input_method():
+    res = subprocess.run(
+        ["kreadconfig6", "--file", "kwinrc", "--group", "Wayland", "--key", "InputMethod"],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    return res.stdout.strip()
+
+
+def apply_input_method(bus, desktop):
+    subprocess.run(
+        [
+            "kwriteconfig6",
+            "--file",
+            "kwinrc",
+            "--group",
+            "Wayland",
+            "--key",
+            "InputMethod",
+            "--type",
+            "path",
+            desktop,
+        ],
+        check=False,
+    )
+    bus.emit_signal(
+        None,
+        "/kwinrc",
+        "org.kde.kconfig.notify",
+        "ConfigChanged",
+        GLib.Variant("(a{saay})", ({"Wayland": [b"InputMethod"]},)),
+    )
+    bus.flush_sync(None)
+    bus.call_sync(
+        "org.kde.KWin",
+        "/KWin",
+        "org.kde.KWin",
+        "reconfigure",
+        None,
+        None,
+        Gio.DBusCallFlags.NO_AUTO_START,
+        1000,
+        None,
+    )
+
+
+def query_screensaver_active(bus):
+    try:
+        res = bus.call_sync(
+            "org.freedesktop.ScreenSaver",
+            "/ScreenSaver",
+            "org.freedesktop.ScreenSaver",
+            "GetActive",
+            None,
+            GLib.VariantType("(b)"),
+            Gio.DBusCallFlags.NONE,
+            2000,
+            None,
+        )
+        return bool(res.unpack()[0])
+    except Exception as exc:
+        print(f"caihong-lockscreen-vkbd: GetActive failed: {exc}", file=sys.stderr, flush=True)
+        return None
+
+
+def main():
+    ensure_session_env()
+    bus = Gio.bus_get_sync(Gio.BusType.SESSION, None)
+    state = {"saved": read_saved(), "swapped": False}
+
+    def on_lock():
+        if state["swapped"]:
+            return
+        cur = read_input_method()
+        saved = state["saved"] if state["saved"] is not None else read_saved()
+        if cur == PLASMA_KB_DESKTOP:
+            if saved is not None:
+                state["saved"] = saved
+                state["swapped"] = True
+                print(f"caihong-lockscreen-vkbd: already swapped (saved={saved})", flush=True)
+            else:
+                print("caihong-lockscreen-vkbd: InputMethod already plasma-keyboard", flush=True)
+            return
+        if saved is None:
+            write_saved(cur)
+            saved = cur
+        state["saved"] = saved
+        state["swapped"] = True
+        print(f"caihong-lockscreen-vkbd: lock -> plasma-keyboard (saved={saved})", flush=True)
+        try:
+            apply_input_method(bus, PLASMA_KB_DESKTOP)
+        except Exception as exc:
+            print(f"caihong-lockscreen-vkbd: lock switch failed: {exc}", file=sys.stderr, flush=True)
+
+    def on_unlock():
+        saved = state["saved"] if state["swapped"] else read_saved()
+        if saved is None:
+            state["saved"] = None
+            state["swapped"] = False
+            return
+        state["swapped"] = False
+        state["saved"] = None
+        print(f"caihong-lockscreen-vkbd: unlock -> restore {saved}", flush=True)
+        try:
+            apply_input_method(bus, saved)
+            clear_saved()
+        except Exception as exc:
+            print(f"caihong-lockscreen-vkbd: unlock restore failed: {exc}", file=sys.stderr, flush=True)
+
+    def sync_active():
+        active = query_screensaver_active(bus)
+        if active is None:
+            return True
+        if active:
+            on_lock()
+        else:
+            on_unlock()
+        return False
+
+    def on_active_changed(_conn, _sender, _path, _iface, _signal, params):
+        if bool(params.unpack()[0]):
+            on_lock()
+        else:
+            on_unlock()
+
+    bus.signal_subscribe(
+        None,
+        "org.freedesktop.ScreenSaver",
+        "ActiveChanged",
+        "/ScreenSaver",
+        None,
+        Gio.DBusSignalFlags.NONE,
+        on_active_changed,
+    )
+
+    loop = GLib.MainLoop()
+
+    def handle_stop(*_args):
+        on_unlock()
+        loop.quit()
+
+    signal.signal(signal.SIGTERM, handle_stop)
+    signal.signal(signal.SIGINT, handle_stop)
+    if sync_active():
+        GLib.timeout_add_seconds(1, sync_active)
+    print("caihong-lockscreen-vkbd: watching org.freedesktop.ScreenSaver.ActiveChanged", flush=True)
+    loop.run()
+
+
+if __name__ == "__main__":
+    main()

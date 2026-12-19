@@ -20,7 +20,7 @@ ProtectHome=yes
 ReadWritePaths=/sys
 ProtectKernelModules=yes
 ProtectControlGroups=yes
-RestrictAddressFamilies=AF_UNIX
+RestrictAddressFamilies=AF_UNIX AF_NETLINK
 RestrictSUIDSGID=yes
 LockPersonality=yes
 

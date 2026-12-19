@@ -1,0 +1,13 @@
+[Unit]
+Description=Switch KWin InputMethod to Plasma Keyboard while screen is locked
+After=plasma-kwin_wayland.service
+PartOf=graphical-session.target
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/python3 /usr/local/sbin/caihong-lockscreen-vkbd
+Restart=on-failure
+RestartSec=2
+
+[Install]
+WantedBy=graphical-session.target
