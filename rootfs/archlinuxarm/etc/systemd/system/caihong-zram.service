@@ -1,0 +1,12 @@
+[Unit]
+Description=Compressed RAM swap (zram0, zstd)
+After=local-fs.target
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/local/sbin/caihong-zram-start
+ExecStop=/usr/local/sbin/caihong-zram-stop
+
+[Install]
+WantedBy=multi-user.target
