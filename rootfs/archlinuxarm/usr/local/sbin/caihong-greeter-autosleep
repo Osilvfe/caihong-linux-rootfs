@@ -369,6 +369,19 @@ class GreeterHelper:
         GLib.idle_add(self.refresh)
         return
 
+    def on_session_properties_changed(self, _conn, _sender, _path, _iface, _signal, params):
+        try:
+            iface, changed, invalidated = params.unpack()
+        except Exception:
+            return
+        if iface != SESSION_IFACE:
+            return
+        interesting = {"Active", "State", "Class", "Type", "Seat", "Display", "User", "Name"}
+        keys = set(changed.keys()) | set(invalidated or [])
+        if interesting & keys:
+            GLib.idle_add(self.refresh)
+        return
+
     def on_prepare_for_sleep(self, _conn, _sender, _path, _iface, _signal, params):
         starting = bool(params.unpack()[0])
         if starting:
@@ -394,6 +407,11 @@ def main():
             LOGIND, LOGIND_IFACE, member, LOGIND_PATH, None,
             Gio.DBusSignalFlags.NONE, helper.on_session_signal,
         )
+    bus.signal_subscribe(
+        LOGIND, "org.freedesktop.DBus.Properties", "PropertiesChanged",
+        None, SESSION_IFACE, Gio.DBusSignalFlags.NONE,
+        helper.on_session_properties_changed,
+    )
     bus.signal_subscribe(
         LOGIND, LOGIND_IFACE, "PrepareForSleep", LOGIND_PATH, None,
         Gio.DBusSignalFlags.NONE, helper.on_prepare_for_sleep,
