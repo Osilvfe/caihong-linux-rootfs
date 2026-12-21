@@ -1,0 +1,442 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-2.0-only
+"""Event-driven greeter helper: idle auto-suspend and display wake on input.
+
+Uses logind D-Bus session signals and GLib input watches (no polling).
+Discovers the greeter session's runtime UID, session bus and Wayland socket
+from logind instead of hardcoding them, and stays resident across user logins
+and logouts so it re-arms whenever the greeter comes back.
+"""
+
+import glob
+import os
+import pwd
+import shutil
+import signal
+import stat
+import subprocess
+import sys
+import time
+from gi.repository import Gio, GLib
+
+IDLE_TIMEOUT_SEC = 180
+IGNORED_INPUT_SUBSTRINGS = ("headset jack", "hdmi", "dp ")
+LOGIND = "org.freedesktop.login1"
+LOGIND_PATH = "/org/freedesktop/login1"
+LOGIND_IFACE = "org.freedesktop.login1.Manager"
+SESSION_IFACE = "org.freedesktop.login1.Session"
+
+
+def _unwrap(value):
+    if isinstance(value, GLib.Variant):
+        return value.unpack()
+    return value
+
+
+def _props_call(bus, method, params, reply_type):
+    res = bus.call_sync(
+        LOGIND,
+        LOGIND_PATH,
+        LOGIND_IFACE,
+        method,
+        params,
+        GLib.VariantType(reply_type),
+        Gio.DBusCallFlags.NONE,
+        3000,
+        None,
+    )
+    return res.unpack()
+
+
+def session_properties(bus, path):
+    res = bus.call_sync(
+        LOGIND,
+        path,
+        "org.freedesktop.DBus.Properties",
+        "GetAll",
+        GLib.Variant("(s)", (SESSION_IFACE,)),
+        GLib.VariantType("(a{sv})"),
+        Gio.DBusCallFlags.NONE,
+        3000,
+        None,
+    )
+    raw = res.unpack()[0]
+    return {key: _unwrap(value) for key, value in raw.items()}
+
+
+def find_wayland_display(runtime_dir, preferred=""):
+    if preferred:
+        if os.path.isabs(preferred):
+            if os.path.exists(preferred):
+                return preferred
+        elif os.path.exists(os.path.join(runtime_dir, preferred)):
+            return preferred
+    for sock in sorted(glob.glob(os.path.join(runtime_dir, "wayland-*"))):
+        if sock.endswith(".lock"):
+            continue
+        try:
+            if stat.S_ISSOCK(os.stat(sock).st_mode):
+                return os.path.basename(sock)
+        except OSError:
+            continue
+    return preferred or "wayland-0"
+
+
+class GreeterSession:
+    def __init__(self, session_id, uid, name, display):
+        self.session_id = session_id
+        self.uid = uid
+        try:
+            entry = pwd.getpwuid(uid)
+            self.name = entry.pw_name
+            self.home = entry.pw_dir
+            self.gid = entry.pw_gid
+        except KeyError:
+            self.name = name or str(uid)
+            self.home = "/"
+            self.gid = uid
+        self.runtime_dir = f"/run/user/{uid}"
+        self.display = display
+        self.wayland_display = find_wayland_display(self.runtime_dir, display)
+
+    def identity(self):
+        return (self.session_id, self.uid, self.wayland_display)
+
+
+def discover_seat0(bus):
+    """Return (state, GreeterSession | None) for graphical sessions on seat0."""
+    try:
+        sessions = _props_call(bus, "ListSessions", None, "(a(susso))")[0]
+    except Exception as exc:
+        print(f"caihong-greeter-autosleep: ListSessions failed: {exc}", file=sys.stderr, flush=True)
+        return "none", None
+
+    greeter = None
+    for sid, uid, user_name, seat_id, path in sessions:
+        try:
+            props = session_properties(bus, path)
+        except Exception:
+            continue
+        seat_prop = props.get("Seat", seat_id)
+        if isinstance(seat_prop, (tuple, list)):
+            seat = seat_prop[0] if seat_prop else seat_id
+        else:
+            seat = seat_prop or seat_id
+        if seat != "seat0":
+            continue
+        state = props.get("State", "")
+        if state not in ("active", "online"):
+            continue
+        sclass = props.get("Class", "")
+        stype = props.get("Type", "")
+        if sclass == "user" and stype in ("wayland", "x11"):
+            return "user", None
+        if sclass == "greeter":
+            user_prop = props.get("User", uid)
+            if isinstance(user_prop, (tuple, list)):
+                uid = int(user_prop[0]) if user_prop else uid
+            display = props.get("Display", "") or ""
+            greeter = GreeterSession(sid, int(uid), user_name, display)
+    if greeter is not None:
+        return "greeter", greeter
+    return "none", None
+
+
+def display_is_off():
+    """Return True when DPMS, backlight power or brightness is still off."""
+    for path in glob.glob("/sys/class/drm/card*-DSI-*/dpms"):
+        try:
+            if open(path, encoding="utf-8").read().strip().lower() != "on":
+                return True
+        except OSError:
+            pass
+    for path in glob.glob("/sys/class/backlight/*/bl_power"):
+        try:
+            if open(path, encoding="utf-8").read().strip() != "0":
+                return True
+        except OSError:
+            pass
+    for path in glob.glob("/sys/class/backlight/*/brightness"):
+        try:
+            if int(open(path, encoding="utf-8").read().strip()) <= 0:
+                return True
+        except (OSError, ValueError):
+            pass
+    return False
+
+
+def wake_greeter_display(info):
+    """Ask the greeter's KWin for DPMS on using the session's own runtime dir."""
+    if not os.path.isdir(info.runtime_dir):
+        return False
+    wayland_display = find_wayland_display(info.runtime_dir, info.display)
+    setpriv = shutil.which("setpriv") or "/usr/bin/setpriv"
+    env = {
+        "HOME": info.home,
+        "USER": info.name,
+        "LOGNAME": info.name,
+        "XDG_RUNTIME_DIR": info.runtime_dir,
+        "DBUS_SESSION_BUS_ADDRESS": f"unix:path={info.runtime_dir}/bus",
+        "WAYLAND_DISPLAY": wayland_display,
+        "XDG_SESSION_TYPE": "wayland",
+        "XDG_CURRENT_DESKTOP": "KDE",
+        "QT_QPA_PLATFORM": "wayland",
+        "PATH": "/usr/local/sbin:/usr/local/bin:/usr/bin",
+    }
+    for _ in range(2):
+        try:
+            subprocess.run(
+                [setpriv, f"--reuid={info.uid}", f"--regid={info.gid}", "--clear-groups",
+                 "kscreen-doctor", "--dpms", "on"],
+                env=env,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=3,
+                check=False,
+            )
+        except (OSError, subprocess.SubprocessError):
+            return False
+        time.sleep(0.3)
+        if not display_is_off():
+            return True
+    return False
+
+
+def is_on_battery():
+    """Return True only when no external power supply is online."""
+    for psy in glob.glob("/sys/class/power_supply/*"):
+        try:
+            ptype = open(os.path.join(psy, "type"), encoding="utf-8").read().strip()
+        except OSError:
+            continue
+        if ptype == "Battery":
+            continue
+        try:
+            if open(os.path.join(psy, "online"), encoding="utf-8").read().strip() == "1":
+                return False
+        except OSError:
+            continue
+    return True
+
+
+class GreeterHelper:
+    def __init__(self, bus):
+        self.bus = bus
+        self.greeter = None
+        self.user_active = False
+        self.input_fds = []
+        self.input_watches = []
+        self.timer_id = None
+
+    def open_inputs(self):
+        self.close_inputs()
+        for name_path in sorted(glob.glob("/sys/class/input/event*/device/name")):
+            try:
+                dev_name = open(name_path, encoding="utf-8").read().strip().lower()
+            except OSError:
+                continue
+            if any(skip in dev_name for skip in IGNORED_INPUT_SUBSTRINGS):
+                continue
+            ev_name = os.path.basename(os.path.dirname(os.path.dirname(name_path)))
+            try:
+                fd = os.open(f"/dev/input/{ev_name}", os.O_RDONLY | os.O_NONBLOCK)
+            except OSError:
+                continue
+            watch = GLib.io_add_watch(
+                fd,
+                GLib.PRIORITY_DEFAULT,
+                GLib.IOCondition.IN | GLib.IOCondition.HUP | GLib.IOCondition.ERR,
+                self.on_input,
+            )
+            self.input_fds.append(fd)
+            self.input_watches.append(watch)
+
+    def close_inputs(self):
+        for watch in self.input_watches:
+            try:
+                GLib.source_remove(watch)
+            except Exception:
+                pass
+        self.input_watches = []
+        for fd in self.input_fds:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        self.input_fds = []
+
+    def drain_inputs(self):
+        for fd in list(self.input_fds):
+            while True:
+                try:
+                    data = os.read(fd, 4096)
+                    if not data:
+                        break
+                except (BlockingIOError, OSError):
+                    break
+
+    def reopen_if_greeter(self):
+        if self.greeter is not None and not self.input_fds:
+            self.open_inputs()
+        return False
+
+    def on_input(self, _source, condition):
+        if condition & (GLib.IOCondition.HUP | GLib.IOCondition.ERR):
+            self.close_inputs()
+            GLib.timeout_add_seconds(1, self.reopen_if_greeter)
+            return False
+        self.drain_inputs()
+        if self.greeter is None:
+            return True
+        if display_is_off():
+            print(
+                "caihong-greeter-autosleep: input at greeter -> waking display",
+                flush=True,
+            )
+            wake_greeter_display(self.greeter)
+        self.arm_timer(reset=True)
+        return True
+
+    def disarm_timer(self):
+        if self.timer_id is not None:
+            try:
+                GLib.source_remove(self.timer_id)
+            except Exception:
+                pass
+            self.timer_id = None
+
+    def arm_timer(self, reset=False):
+        if reset:
+            self.disarm_timer()
+        if self.timer_id is None:
+            self.timer_id = GLib.timeout_add_seconds(IDLE_TIMEOUT_SEC, self.on_idle)
+
+    def on_idle(self):
+        self.timer_id = None
+        if self.greeter is None:
+            return False
+        if not is_on_battery():
+            self.arm_timer()
+            return False
+        print(
+            f"caihong-greeter-autosleep: idle {IDLE_TIMEOUT_SEC}s on battery at greeter -> suspend",
+            flush=True,
+        )
+        try:
+            subprocess.run([shutil.which("systemctl") or "systemctl", "suspend"], check=False)
+        except (OSError, subprocess.SubprocessError):
+            pass
+        time.sleep(1)
+        self.drain_inputs()
+        self.refresh()
+        return False
+
+    def refresh(self):
+        state, info = discover_seat0(self.bus)
+        if state == "user":
+            if not self.user_active:
+                print("caihong-greeter-autosleep: interactive user session active; idle helper disarmed", flush=True)
+            self.user_active = True
+            self.greeter = None
+            self.close_inputs()
+            self.disarm_timer()
+            return False
+
+        self.user_active = False
+        if state == "greeter":
+            if self.greeter is None or self.greeter.identity() != info.identity():
+                print(
+                    f"caihong-greeter-autosleep: greeter session {info.session_id} uid={info.uid} "
+                    f"display={info.wayland_display}; armed",
+                    flush=True,
+                )
+                self.greeter = info
+                self.open_inputs()
+                self.arm_timer(reset=True)
+            else:
+                self.greeter = info
+                self.arm_timer()
+            return False
+
+        if self.greeter is not None:
+            print("caihong-greeter-autosleep: no greeter session; idle helper disarmed", flush=True)
+        self.greeter = None
+        self.close_inputs()
+        self.disarm_timer()
+        return False
+
+    def on_session_signal(self, *_args):
+        GLib.idle_add(self.refresh)
+        return
+
+    def on_session_properties_changed(self, _conn, _sender, _path, _iface, _signal, params):
+        try:
+            iface, changed, invalidated = params.unpack()
+        except Exception:
+            return
+        if iface != SESSION_IFACE:
+            return
+        interesting = {"Active", "State", "Class", "Type", "Seat", "Display", "User", "Name"}
+        keys = set(changed.keys()) | set(invalidated or [])
+        if interesting & keys:
+            GLib.idle_add(self.refresh)
+        return
+
+    def on_prepare_for_sleep(self, _conn, _sender, _path, _iface, _signal, params):
+        starting = bool(params.unpack()[0])
+        if starting:
+            self.disarm_timer()
+        else:
+            GLib.timeout_add(500, self.after_resume)
+
+    def after_resume(self):
+        self.drain_inputs()
+        self.refresh()
+        return False
+
+
+def main():
+    try:
+        bus = Gio.bus_get_sync(Gio.BusType.SYSTEM, None)
+    except Exception as exc:
+        print(f"caihong-greeter-autosleep: cannot connect to system bus: {exc}", file=sys.stderr, flush=True)
+        return 1
+    helper = GreeterHelper(bus)
+    for member in ("SessionNew", "SessionRemoved"):
+        bus.signal_subscribe(
+            LOGIND, LOGIND_IFACE, member, LOGIND_PATH, None,
+            Gio.DBusSignalFlags.NONE, helper.on_session_signal,
+        )
+    bus.signal_subscribe(
+        LOGIND, "org.freedesktop.DBus.Properties", "PropertiesChanged",
+        None, SESSION_IFACE, Gio.DBusSignalFlags.NONE,
+        helper.on_session_properties_changed,
+    )
+    bus.signal_subscribe(
+        LOGIND, LOGIND_IFACE, "PrepareForSleep", LOGIND_PATH, None,
+        Gio.DBusSignalFlags.NONE, helper.on_prepare_for_sleep,
+    )
+    bus.signal_subscribe(
+        "org.freedesktop.DBus", "org.freedesktop.DBus", "NameOwnerChanged",
+        "/org/freedesktop/DBus", LOGIND, Gio.DBusSignalFlags.NONE,
+        helper.on_session_signal,
+    )
+    helper.refresh()
+    loop = GLib.MainLoop()
+
+    def stop(*_args):
+        loop.quit()
+
+    signal.signal(signal.SIGTERM, stop)
+    signal.signal(signal.SIGINT, stop)
+    print("caihong-greeter-autosleep: watching logind sessions and greeter input", flush=True)
+    try:
+        loop.run()
+    finally:
+        helper.close_inputs()
+        helper.disarm_timer()
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

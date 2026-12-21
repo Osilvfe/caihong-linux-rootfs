@@ -1,0 +1,26 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-only
+# Save last connected Wi-Fi UUID, interface, BSSID, and frequency so
+# caihong-wifi-fast-wake can run a single-channel (~0.2s) scan after s2idle.
+set -eu
+
+IFACE="${1:-}"
+ACTION="${2:-}"
+[ "$ACTION" = "up" ] || exit 0
+[ -n "$IFACE" ] && [ -n "${CONNECTION_UUID:-}" ] || exit 0
+
+LINK=$(iw dev "$IFACE" link 2>/dev/null || true)
+case "$LINK" in
+	"Connected to "*) ;;
+	*) exit 0 ;;
+esac
+
+BSSID=$(printf '%s\n' "$LINK" | awk 'NR==1 {print tolower($3); exit}')
+FREQ=$(printf '%s\n' "$LINK" | awk '/^[[:space:]]*freq:/ {print int($2); exit}')
+[ -n "${FREQ:-}" ] || exit 0
+
+TMP=/run/caihong-last-wifi.$$
+printf 'UUID=%s\nDEV=%s\nBSSID=%s\nFREQ=%s\n' \
+	"$CONNECTION_UUID" "$IFACE" "${BSSID:-}" "$FREQ" > "$TMP"
+chmod 0644 "$TMP"
+mv -f "$TMP" /run/caihong-last-wifi

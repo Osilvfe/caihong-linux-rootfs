@@ -1,0 +1,11 @@
+[Unit]
+Description=Caihong post-suspend async tuning and Wi-Fi fast-wake
+DefaultDependencies=no
+After=suspend.target
+
+[Service]
+Type=simple
+ExecStart=/usr/local/sbin/caihong-resume-post
+
+[Install]
+WantedBy=suspend.target
