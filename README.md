@@ -6,7 +6,7 @@ This repository builds an Arch Linux ARM userspace, matching mainline Linux
 kernel, and Android boot images for the OnePlus Pad Pro (`caihong`). It is a
 development release for this device; review the status table before installing.
 The kernel source is maintained in [Osilvfe/linux](https://github.com/Osilvfe/linux),
-with Caihong device work built from the `caihong-v7.3` branch.
+with Caihong device work built from the `caihong-v7.4` branch.
 
 ## Device status
 

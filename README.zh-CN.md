@@ -7,7 +7,7 @@ mainline Linux 内核和 Android boot 镜像。目前属于该设备的开发版
 阅读下方设备状态表。
 
 内核源码位于 [Osilvfe/linux](https://github.com/Osilvfe/linux)，设备工作使用
-`caihong-v7.3` 分支构建。
+`caihong-v7.4` 分支构建。
 
 boot 镜像采用 Android boot image v2 格式，仅包含 Linux `Image` 和 Caihong
 设备树，不含 ramdisk。双系统镜像直接挂载 GPT 分区名为 `linux` 的分区：
