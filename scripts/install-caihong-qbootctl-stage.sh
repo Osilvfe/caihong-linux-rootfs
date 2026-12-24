@@ -11,6 +11,7 @@ project_dir=$(cd -- "$(dirname -- "$0")/.." && pwd)
 stage=${1:-}
 build_root=${CAIHONG_BUILD_ROOT:-}
 source_tree="$project_dir/external/qbootctl"
+patch_file=$project_dir/packaging/qbootctl/0001-bootctrl-give-active-type-guids-to-activated-slot.patch
 
 if [[ -z $stage || ! -d $stage ]]; then
 	echo "usage: $0 STAGE_DIR" >&2
@@ -32,7 +33,11 @@ build_root=$(cd -- "$build_root" && pwd)
 	echo "missing qbootctl source; run scripts/checkout-dependencies.sh" >&2
 	exit 1
 }
-for tool in chroot git meson rsync; do
+[[ -f $patch_file ]] || {
+	echo "missing qbootctl patch: $patch_file" >&2
+	exit 1
+}
+for tool in chroot git meson patch rsync; do
 	command -v "$tool" >/dev/null 2>&1 || {
 		echo "missing host tool: $tool" >&2
 		exit 1
@@ -50,6 +55,7 @@ trap cleanup EXIT HUP INT TERM
 mkdir -p "$source_copy"
 rsync -aHAX --numeric-ids --exclude=.git --exclude=build \
 	"$source_tree/" "$source_copy/"
+patch -d "$source_copy" -Np1 --batch -i "$patch_file"
 install -d -m 0755 "$build_root/var/tmp"
 rm -rf -- "$build_root/var/tmp/caihong-qbootctl-src" \
 	"$build_root/var/tmp/caihong-qbootctl-install"
