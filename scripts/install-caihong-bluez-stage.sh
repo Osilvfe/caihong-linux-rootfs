@@ -93,6 +93,7 @@ rsync -aHAX --numeric-ids --exclude=.git \
 
 chroot_env=(/usr/bin/env -i HOME=/root LANG=C
 	PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin)
+# shellcheck disable=SC2016 # the build script runs inside the chroot
 chroot "$build_root" "${chroot_env[@]}" /bin/sh -ceu '
 	cd /var/tmp/caihong-bluez-src
 	./configure --prefix=/usr --sysconfdir=/etc --localstatedir=/var \
