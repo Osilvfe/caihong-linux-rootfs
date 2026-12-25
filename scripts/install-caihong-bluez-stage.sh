@@ -104,8 +104,8 @@ chroot "$build_root" "${chroot_env[@]}" /bin/sh -ceu '
 		--disable-cups --disable-obex --disable-mesh --disable-midi \
 		--disable-client --disable-tools --disable-monitor \
 		--disable-manpages --disable-testing --disable-datafiles
-	make -j"$(nproc)"
-'
+	make -j"$1"
+' sh "$(nproc)"
 
 daemon=$build_root/var/tmp/caihong-bluez-src/src/bluetoothd
 [[ -x $daemon ]] || {
