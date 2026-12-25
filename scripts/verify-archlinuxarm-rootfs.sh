@@ -28,6 +28,7 @@ etc/systemd/system/caihong-autocharge.service
 etc/systemd/system/caihong-fix-kwin-brightness.service
 etc/systemd/system/caihong-clean-pogo-kde.service
 etc/systemd/system/caihong-bluetooth-autostart.service
+etc/systemd/system/caihong-keyboard-bt.service
 etc/systemd/system/caihong-hardware-mac.service
 etc/systemd/system/caihong-hotspot.service
 etc/systemd/system/caihong-mark-boot-successful.service
@@ -44,6 +45,7 @@ etc/systemd/system/bluetooth.target.wants/bluetooth.service
 etc/systemd/system/display-manager.service
 etc/systemd/system/multi-user.target.wants/NetworkManager.service
 etc/systemd/system/multi-user.target.wants/caihong-bluetooth-autostart.service
+etc/systemd/system/multi-user.target.wants/caihong-keyboard-bt.service
 etc/systemd/system/multi-user.target.wants/caihong-hardware-mac.service
 etc/systemd/system/multi-user.target.wants/caihong-adbd.service
 etc/systemd/system/multi-user.target.wants/caihong-mark-boot-successful.service
@@ -83,6 +85,10 @@ usr/share/licenses/caihong-npu/LICENSE.geniex-qairt-plugin
 usr/share/licenses/caihong-npu/THIRD_PARTY_NOTICES.QAIRT.md
 usr/lib/firmware/qcom/sm8650/Oneplus/caihong/vpu33_4v.mbn
 usr/local/sbin/caihong-bluetooth-autostart
+usr/local/sbin/caihong-keyboard-bt
+usr/lib/bluetooth/bluetoothd-caihong
+usr/lib/systemd/system/bluetooth.service.d/10-caihong-bluez.conf
+usr/share/caihong/bluez-build-info
 usr/local/sbin/caihong-hardware-mac
 usr/local/sbin/caihong-adbd-gadget
 usr/local/sbin/caihong-adbd-run
@@ -358,6 +364,20 @@ fi
 
 if ! grep -qx 'AutoEnable=true' "$target/etc/bluetooth/main.conf"; then
 	echo "BlueZ controller auto-enable policy is missing" >&2
+	failed=1
+fi
+if ! grep -qx 'FilterDiscoverable = false' "$target/etc/bluetooth/main.conf"; then
+	echo "BlueZ discoverable filter would hide the pogo keyboard over LE" >&2
+	failed=1
+fi
+if [[ ! -x $target/usr/lib/bluetooth/bluetoothd-caihong ]] ||
+	! grep -qx 'ExecStart=/usr/lib/bluetooth/bluetoothd-caihong' \
+		"$target/usr/lib/systemd/system/bluetooth.service.d/10-caihong-bluez.conf" 2>/dev/null; then
+	echo "Caihong bluetoothd drop-in is missing or not executable" >&2
+	failed=1
+fi
+if [[ ! -x $target/usr/local/sbin/caihong-keyboard-bt ]]; then
+	echo "pogo keyboard Bluetooth link manager is missing" >&2
 	failed=1
 fi
 if ! grep -qx 'launchState=enable' "$target/etc/xdg/bluedevilglobalrc"; then

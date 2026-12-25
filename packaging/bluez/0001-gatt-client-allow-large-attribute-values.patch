@@ -1,0 +1,65 @@
+# Subject: shared/gatt-client: allow attribute values larger than 512 bytes
+# Applied by scripts/install-caihong-bluez-stage.sh before building bluez 5.88.
+#
+# BlueZ's GATT client caps every read at BT_ATT_MAX_VALUE_LEN (512 bytes,
+# src/shared/att-types.h).  The OnePlus Pad Pro keyboard (OPK2402) answers the
+# HID Report Map read with a 516-byte ATT Read Response (MTU 517).  The map
+# was cut to 512 bytes, hid-multitouch then failed to parse the last item
+# ("item fetching failed at offset 511/512") and the keyboard connected over
+# Bluetooth without creating any input device.
+#
+# Allow reads up to 4096 bytes and treat the trailing Read Blob "Invalid
+# Offset" error (the keyboard's reply once the whole 516-byte value has been
+# read) as the end of the attribute instead of a failed read.
+#
+diff --git a/src/shared/gatt-client.c b/src/shared/gatt-client.c
+--- a/src/shared/gatt-client.c
++++ b/src/shared/gatt-client.c
+@@ -2998,6 +2998,9 @@
+ 	return req->id;
+ }
+ 
++/* Allow attribute values (e.g. HID Report Map) larger than 512 bytes */
++#define BT_ATT_MAX_READ_LEN 4096
++
+ struct read_long_op {
+ 	struct bt_gatt_client *client;
+ 	int ref_count;
+@@ -3026,8 +3029,8 @@
+ 	void *buf;
+ 
+ 	/* Truncate if the data would exceed maximum length */
+-	if (op->offset + len > BT_ATT_MAX_VALUE_LEN)
+-		len = BT_ATT_MAX_VALUE_LEN - op->offset;
++	if (op->offset + len > BT_ATT_MAX_READ_LEN)
++		len = BT_ATT_MAX_READ_LEN - op->offset;
+ 
+ 	buf = realloc(op->iov.iov_base, op->iov.iov_len + len);
+ 	if (!buf)
+@@ -3052,8 +3055,16 @@
+ 	uint8_t att_ecode = 0;
+ 
+ 	if (opcode == BT_ATT_OP_ERROR_RSP) {
+-		success = false;
+ 		att_ecode = process_error(pdu, length);
++		/* Devices with a HID Report Map larger than 512 bytes answer the
++		 * first Read Blob at end of value with Invalid Offset; treat it
++		 * as the end of the attribute rather than an error.
++		 */
++		if (op->offset && att_ecode == BT_ATT_ERROR_INVALID_OFFSET) {
++			att_ecode = 0;
++			goto success;
++		}
++		success = false;
+ 		goto done;
+ 	}
+ 
+@@ -3072,7 +3083,7 @@
+ 		goto done;
+ 	}
+ 
+-	if (op->offset >= BT_ATT_MAX_VALUE_LEN)
++	if (op->offset >= BT_ATT_MAX_READ_LEN)
+ 		goto success;
+ 
+ 	if (length >= bt_att_get_mtu(op->client->att) - 1) {

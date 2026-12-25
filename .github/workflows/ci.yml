@@ -29,6 +29,7 @@ jobs:
           python3 tools/test-release-packages.py
           python3 tools/test-build-root-resolver.py
           python3 tools/test-adbd-serial.py
+          python3 tools/test-caihong-keyboard-bt.py
           python3 tools/test-caihong-adbd-gadget.py
           python3 tools/test-rootfs-runtime.py
           python3 tools/test-display-manager-migration.py
@@ -56,6 +57,7 @@ jobs:
             scripts/install-caihong-qbootctl-stage.sh \
             scripts/install-caihong-utilities-stage.sh \
             scripts/install-caihong-ppd-stage.sh \
+            scripts/install-caihong-bluez-stage.sh \
             scripts/install-caihong-ssc-stage.sh \
             packaging/libssc/run-regression.sh \
             scripts/package-archlinuxarm-rootfs.sh \

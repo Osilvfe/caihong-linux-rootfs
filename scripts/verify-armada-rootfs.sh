@@ -118,6 +118,12 @@ required_paths=(
 	usr/share/caihong/ssc-build-info
 	usr/share/licenses/caihong-ssc/LICENSE.libssc
 	var/lib/caihong-ssc/root/sensors/sns_reg.conf
+	usr/lib/bluetooth/bluetoothd-caihong
+	usr/lib/systemd/system/bluetooth.service.d/10-caihong-bluez.conf
+	usr/share/caihong/bluez-build-info
+	usr/local/sbin/caihong-keyboard-bt
+	etc/systemd/system/caihong-keyboard-bt.service
+	etc/systemd/system/multi-user.target.wants/caihong-keyboard-bt.service
 	usr/lib/systemd/system/iio-sensor-proxy.service.d/caihong-ssc.conf
 	usr/lib/tmpfiles.d/caihong-alsa.conf
 	usr/lib/udev/rules.d/99-caihong-flashlight.rules
