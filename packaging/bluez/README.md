@@ -74,5 +74,19 @@ with the keyboard, consumer control and touchpad input nodes.
 `caihong-keyboard-bt` therefore matches the keyboard by `HID_UNIQ` rather than
 by the vendor/product part of the HID name.
 
+The same daemon reads the keyboard's state from typed
+`org.bluez.Device1` D-Bus boolean properties
+(`busctl --system get-property ... Paired` and friends) instead of grepping
+`bluetoothctl info` output: BlueZ prints the peer's advertised name verbatim
+(newlines included, `str2utf8()` only strips leading/trailing whitespace), so
+a nearby device spoofing the keyboard's address could otherwise inject fake
+`Paired: yes` / `Blocked: yes` lines and, for example, get its address
+recorded as already paired. Before pairing, the peer must advertise the
+keyboard's `Name` and `Icon: input-keyboard`; after pairing, the uHID device's
+`HID_NAME` must be `OnePlus Pad Pro Keyboard`, otherwise the fresh bond is
+removed again instead of being trusted. These advertisement fields are public
+and can be copied by a dedicated impersonator, so this raises the bar rather
+than authenticating the keyboard.
+
 The `caihong-platform` packaging pipeline itself has not been rebuilt
 end-to-end with this script yet.
