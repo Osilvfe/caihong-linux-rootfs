@@ -108,19 +108,23 @@ if [ "$command" = status ]; then
 fi
 
 if [ "$#" -gt 0 ]; then
+	v4l2_ok=1
 	if [ "$command" = on ]; then
 		# The PM8550 flash driver accepts 5,000..500,000 in 5,000 steps.
 		intensity=$((requested_level * 500000 / 100))
 		[ "$intensity" -ge 5000 ] || intensity=5000
 		for node do
-			v4l2-ctl -d "$node" --set-ctrl="intensity_torch_mode=$intensity,led_mode=2"
+			v4l2-ctl -d "$node" --set-ctrl="intensity_torch_mode=$intensity,led_mode=2" || v4l2_ok=0
 		done
 	else
 		for node do
-			v4l2-ctl -d "$node" --set-ctrl=led_mode=0
+			v4l2-ctl -d "$node" --set-ctrl=led_mode=0 || v4l2_ok=0
 		done
 	fi
-	exit 0
+	if [ "$v4l2_ok" = 1 ]; then
+		exit 0
+	fi
+	# Fall back to the LED sysfs interface when the V4L2 nodes fail.
 fi
 
 for node in $(sysfs_flash_nodes); do
