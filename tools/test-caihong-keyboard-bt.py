@@ -6,7 +6,7 @@ import subprocess
 import tempfile
 import unittest
 from pathlib import Path
-from unittest.mock import Mock, call, patch
+from unittest.mock import Mock, patch
 
 
 PROJECT = Path(__file__).resolve().parents[1]
@@ -39,10 +39,12 @@ class KeyboardBluetoothTests(unittest.TestCase):
         self.run_dir = self.root / 'run'
         self.persist_dir = self.root / 'persist'
         self.unbound_file = self.persist_dir / 'unbound'
+        self.provisioned_file = self.persist_dir / 'provisioned'
         self.state_patches = (
             patch.multiple(keyboard_bt, RUN_DIR=self.run_dir,
                            RUN_ADDR=self.run_dir / 'addr',
                            UNBOUND_FILE=self.unbound_file,
+                           PROVISIONED_FILE=self.provisioned_file,
                            PERSIST_DIR=self.persist_dir,
                            PERSIST_ADDR=self.persist_dir / 'addr'),
         )
@@ -265,9 +267,9 @@ class KeyboardBluetoothTests(unittest.TestCase):
                                  side_effect=fake_bind) as bind, \
                     patch.object(keyboard_bt, 'btctl') as btctl:
                 keyboard_bt.connect_paired(MAC, window=5.0)
-            bind.assert_called_with(MAC)
-            btctl.assert_not_called()
-            self.assertTrue(keyboard_bt.link_ready(MAC, timeout=0.0))
+                bind.assert_called_with(MAC)
+                btctl.assert_not_called()
+                self.assertTrue(keyboard_bt.link_ready(MAC, timeout=0.0))
         finally:
             self._exit(patches)
 
@@ -453,6 +455,9 @@ class KeyboardBluetoothTests(unittest.TestCase):
             elif t == 8.0:
                 raise KeyboardInterrupt
 
+        # The keyboard was already paired before this service first saw it;
+        # the attach path must not start a pairing worker for it.
+        keyboard_bt.mark_provisioned(MAC)
         start_worker = Mock()
         stop_worker = Mock()
         self._enter(hid_patches)
@@ -475,6 +480,37 @@ class KeyboardBluetoothTests(unittest.TestCase):
             self.assertTrue(stop_worker.called)
         finally:
             self._exit(hid_patches)
+
+    def test_main_starts_attach_worker_for_unprovisioned_keyboard(self):
+        dev, driver, hid_patches = self._fake_hid_tree()
+        serial = self.root / 'serial' / 'serial1-0'
+        serial.mkdir(parents=True)
+        (serial / 'attached').write_text('1\n', encoding='ascii')
+        (serial / 'bdaddr').write_text(MAC.lower() + '\n', encoding='ascii')
+        clock = {'now': 0.0}
+
+        def fake_sleep(seconds):
+            clock['now'] += 0.5
+            raise KeyboardInterrupt
+
+        start_worker = Mock()
+        stop_worker = Mock()
+        self._enter(hid_patches)
+        try:
+            with patch.multiple(keyboard_bt,
+                                SERIAL_DEVICES=self.root / 'serial',
+                                start_worker=start_worker,
+                                stop_worker=stop_worker), \
+                    patch.object(keyboard_bt.time, 'monotonic',
+                                 side_effect=lambda: clock['now']), \
+                    patch.object(keyboard_bt.time, 'sleep', side_effect=fake_sleep):
+                with self.assertRaises(KeyboardInterrupt):
+                    keyboard_bt.main()
+        finally:
+            self._exit(hid_patches)
+        start_worker.assert_called_once_with(attach_mac=MAC)
+        self.assertEqual(keyboard_bt.load_provisioned(), set())
+        self.assertEqual(keyboard_bt.load_unbound(), {(MAC, dev.name)})
 
     def test_scan_for_keyboard_sees_advertising(self):
         log = self.root / 'scan.log'
@@ -499,12 +535,231 @@ class KeyboardBluetoothTests(unittest.TestCase):
         self.assertIn('--timeout', commands[0])
         self.assertEqual(commands[0][-2:], ['scan', 'on'])
 
-    def test_detach_worker_never_auto_pairs_unknown_device(self):
+    def test_hid_match_uses_uniq_when_pnp_ids_are_zero(self):
+        # After re-pairing, BlueZ created the HOG uHID device with vendor and
+        # product 0000:0000 because the PnP ID read failed; HID_UNIQ is still
+        # the keyboard address and must drive unbind/rebind.
+        dev, driver, patches = self._fake_hid_tree('0005:0000:0000.0003', MAC)
+        self._enter(patches)
+        try:
+            self.assertTrue(keyboard_bt.keyboard_hid_ready(MAC))
+            self.assertTrue(keyboard_bt.unbind_keyboard_hid(MAC))
+            self.assertEqual((driver / 'unbind').read_text().strip(), dev.name)
+            self.assertEqual(keyboard_bt.load_unbound(), {(MAC, dev.name)})
+            self.assertEqual(keyboard_bt.keyboard_hid_devices(OTHER_MAC), [])
+        finally:
+            self._exit(patches)
+
+    def test_auto_pair_scans_pairs_trusts_and_records(self):
+        unpaired = f'Device {MAC}\n\tPaired: no\n\tBlocked: no\n'
+        paired = f'Device {MAC}\n\tPaired: yes\n\tBlocked: no\n\tConnected: no\n'
+        with patch.object(keyboard_bt, 'wait_powered', return_value=True), \
+                patch.object(keyboard_bt, 'keyboard_attached', return_value=True), \
+                patch.object(keyboard_bt, 'bt_info',
+                             side_effect=['', unpaired, paired]), \
+                patch.object(keyboard_bt, 'scan_for_keyboard',
+                             return_value=True) as scan, \
+                patch.object(keyboard_bt, 'pair_keyboard',
+                             return_value=(True, 'Pairing successful\n')) as pair, \
+                patch.object(keyboard_bt, 'btctl',
+                             return_value=result('')) as btctl:
+            self.assertTrue(keyboard_bt.auto_pair(MAC, require_attached=True))
+        scan.assert_called_once_with(MAC, keyboard_bt.SCAN_SLICE_SECONDS, None,
+                                     require_attached=True)
+        pair.assert_called_once_with(MAC)
+        btctl.assert_called_once_with('trust', MAC, timeout=8)
+        self.assertEqual(keyboard_bt.load_provisioned(), {MAC})
+        self.assertEqual(self.provisioned_file.read_text().splitlines(), [MAC])
+
+    def test_auto_pair_honours_existing_pairing_without_trusting(self):
+        paired = f'Device {MAC}\n\tPaired: yes\n\tBlocked: no\n'
+        with patch.object(keyboard_bt, 'wait_powered', return_value=True), \
+                patch.object(keyboard_bt, 'keyboard_attached', return_value=True), \
+                patch.object(keyboard_bt, 'bt_info', return_value=paired), \
+                patch.object(keyboard_bt, 'scan_for_keyboard') as scan, \
+                patch.object(keyboard_bt, 'btctl') as btctl:
+            self.assertTrue(keyboard_bt.auto_pair(MAC, require_attached=True))
+        scan.assert_not_called()
+        btctl.assert_not_called()
+        self.assertEqual(keyboard_bt.load_provisioned(), {MAC})
+
+    def test_auto_pair_failure_leaves_keyboard_unprovisioned(self):
+        unpaired = f'Device {MAC}\n\tPaired: no\n\tBlocked: no\n'
+        failed = (False, 'Failed to pair: org.bluez.Error.AuthenticationFailed')
+        with patch.object(keyboard_bt, 'wait_powered', return_value=True), \
+                patch.object(keyboard_bt, 'keyboard_attached', return_value=True), \
+                patch.object(keyboard_bt, 'bt_info',
+                             side_effect=['', unpaired, unpaired]), \
+                patch.object(keyboard_bt, 'scan_for_keyboard', return_value=True), \
+                patch.object(keyboard_bt, 'pair_keyboard',
+                             return_value=failed) as pair, \
+                patch.object(keyboard_bt, 'btctl') as btctl:
+            self.assertFalse(keyboard_bt.auto_pair(MAC, require_attached=True))
+        pair.assert_called_once_with(MAC)
+        btctl.assert_not_called()
+        self.assertFalse(self.provisioned_file.exists())
+        self.assertEqual(keyboard_bt.load_provisioned(), set())
+
+    def _fake_pair_proc(self, output='Pairing successful\n'):
+        proc = Mock()
+        proc.poll.return_value = None
+        proc.communicate.return_value = (output, None)
+
+        def terminate():
+            proc.poll.return_value = 0
+
+        proc.terminate.side_effect = terminate
+        return proc
+
+    def test_pair_keyboard_stops_once_bonded_and_hid_ready(self):
+        # bluetoothctl --timeout N pair only exits when its timer fires, even
+        # after "Pairing successful".  Paired alone is not enough to stop it:
+        # BlueZ sets Paired before HOG is connected, and stopping there left
+        # the keyboard paired without any HID input device on real hardware.
+        proc = self._fake_pair_proc()
+        with patch.object(keyboard_bt.subprocess, 'Popen',
+                          return_value=proc) as popen, \
+                patch.object(keyboard_bt, 'bt_info',
+                             side_effect=['Paired: no', 'Paired: yes',
+                                          'Paired: yes']) as info, \
+                patch.object(keyboard_bt, 'keyboard_hid_ready',
+                             side_effect=[False, True]) as hid_ready, \
+                patch.object(keyboard_bt.time, 'sleep') as sleep:
+            paired, output = keyboard_bt.pair_keyboard(MAC)
+        self.assertTrue(paired)
+        self.assertIn('Pairing successful', output)
+        self.assertEqual(popen.call_args.args[0], [
+            'bluetoothctl', '--timeout', str(keyboard_bt.PAIR_TIMEOUT_SECONDS),
+            '--agent', 'NoInputNoOutput', 'pair', MAC])
+        # Kept waiting while only Paired was set, then stopped once the
+        # keyboard's uHID device was bound.
+        self.assertEqual(info.call_count, 3)
+        self.assertEqual(hid_ready.call_count, 2)
+        self.assertEqual(sleep.call_count, 2)
+        proc.terminate.assert_called_once_with()
+        proc.kill.assert_not_called()
+
+    def test_pair_keyboard_accepts_paired_without_hid_after_timeout(self):
+        # If the HID device never shows up, the bond itself still counts
+        # (same outcome as before), but bluetoothctl is stopped at the end.
+        proc = self._fake_pair_proc()
+        with patch.object(keyboard_bt.subprocess, 'Popen', return_value=proc), \
+                patch.object(keyboard_bt, 'bt_info',
+                             return_value='Paired: yes') as info, \
+                patch.object(keyboard_bt, 'keyboard_hid_ready',
+                             return_value=False), \
+                patch.object(keyboard_bt.time, 'monotonic',
+                             side_effect=[0.0, 1.0, 100.0]), \
+                patch.object(keyboard_bt.time, 'sleep') as sleep:
+            paired, _ = keyboard_bt.pair_keyboard(MAC)
+        self.assertTrue(paired)
+        self.assertEqual(info.call_count, 2)
+        sleep.assert_called_once_with(0.5)
+        proc.terminate.assert_called_once_with()
+        proc.kill.assert_not_called()
+
+    def test_pair_keyboard_timeout_reports_failure(self):
+        proc = self._fake_pair_proc('Attempting to pair with 7C:6C:F0:B7:37:8D\n')
+        unpaired = f'Device {MAC}\n\tPaired: no\n'
+        with patch.object(keyboard_bt.subprocess, 'Popen', return_value=proc), \
+                patch.object(keyboard_bt, 'bt_info', return_value=unpaired), \
+                patch.object(keyboard_bt, 'keyboard_hid_ready',
+                             return_value=False), \
+                patch.object(keyboard_bt.time, 'monotonic',
+                             side_effect=[0.0, 1.0, 100.0]), \
+                patch.object(keyboard_bt.time, 'sleep') as sleep:
+            paired, detail = keyboard_bt.pair_keyboard(MAC)
+        self.assertFalse(paired)
+        self.assertIn('Attempting to pair', detail)
+        sleep.assert_called_once_with(0.5)
+        proc.terminate.assert_called_once_with()
+        proc.kill.assert_not_called()
+
+    def test_auto_pair_never_touches_blocked_keyboard(self):
+        blocked = f'Device {MAC}\n\tPaired: no\n\tBlocked: yes\n'
+        with patch.object(keyboard_bt, 'wait_powered', return_value=True), \
+                patch.object(keyboard_bt, 'keyboard_attached', return_value=True), \
+                patch.object(keyboard_bt, 'bt_info', return_value=blocked), \
+                patch.object(keyboard_bt, 'scan_for_keyboard') as scan, \
+                patch.object(keyboard_bt, 'btctl') as btctl:
+            self.assertFalse(keyboard_bt.auto_pair(MAC, require_attached=True))
+        scan.assert_not_called()
+        btctl.assert_not_called()
+        self.assertEqual(keyboard_bt.load_provisioned(), set())
+
+    def test_attach_worker_records_existing_pairing_without_trust(self):
+        info = f'Device {MAC}\n\tPaired: yes\n\tBlocked: no\n'
+        with patch.object(keyboard_bt, 'bt_info', return_value=info), \
+                patch.object(keyboard_bt, 'auto_pair') as auto_pair, \
+                patch.object(keyboard_bt, 'btctl') as btctl:
+            keyboard_bt.attach_worker(MAC)
+        auto_pair.assert_not_called()
+        btctl.assert_not_called()
+        self.assertEqual(keyboard_bt.load_provisioned(), {MAC})
+
+    def test_attach_worker_pairs_new_keyboard_while_attached(self):
+        with patch.object(keyboard_bt, 'bt_info', return_value=''), \
+                patch.object(keyboard_bt, 'auto_pair', return_value=True) as auto_pair, \
+                patch.object(keyboard_bt, 'keyboard_attached', return_value=True), \
+                patch.object(keyboard_bt, 'unbind_keyboard_hid') as unbind:
+            keyboard_bt.attach_worker(MAC)
+        auto_pair.assert_called_once_with(MAC, require_attached=True, abort=None)
+        unbind.assert_called_once_with(MAC)
+
+    def test_attach_worker_does_not_unbind_after_detach_or_stop(self):
+        # Pairing finishes after the keyboard was already taken off (or the
+        # attach worker was stopped for the detach): the HID device must stay
+        # bound so Bluetooth input works without the pins.
+        abort = Mock()
+        abort.is_set.side_effect = [False, True]
+        with patch.object(keyboard_bt, 'bt_info', return_value=''), \
+                patch.object(keyboard_bt, 'auto_pair', return_value=True), \
+                patch.object(keyboard_bt, 'keyboard_attached', return_value=True), \
+                patch.object(keyboard_bt, 'unbind_keyboard_hid') as unbind:
+            keyboard_bt.attach_worker(MAC, abort)
+        unbind.assert_not_called()
+        with patch.object(keyboard_bt, 'bt_info', return_value=''), \
+                patch.object(keyboard_bt, 'auto_pair', return_value=True), \
+                patch.object(keyboard_bt, 'keyboard_attached', return_value=False), \
+                patch.object(keyboard_bt, 'unbind_keyboard_hid') as unbind:
+            keyboard_bt.attach_worker(MAC)
+        unbind.assert_not_called()
+
+    def test_attach_worker_skips_provisioned_or_blocked_devices(self):
+        keyboard_bt.mark_provisioned(MAC)
+        with patch.object(keyboard_bt, 'bt_info') as info, \
+                patch.object(keyboard_bt, 'auto_pair') as auto_pair:
+            keyboard_bt.attach_worker(MAC)
+        info.assert_not_called()
+        auto_pair.assert_not_called()
+        # A different new keyboard that is blocked is left alone.
+        blocked = f'Device {OTHER_MAC}\n\tPaired: no\n\tBlocked: yes\n'
+        with patch.object(keyboard_bt, 'bt_info', return_value=blocked), \
+                patch.object(keyboard_bt, 'auto_pair') as auto_pair:
+            keyboard_bt.attach_worker(OTHER_MAC)
+        auto_pair.assert_not_called()
+        self.assertNotIn(OTHER_MAC, keyboard_bt.load_provisioned())
+
+    def test_detach_worker_auto_pairs_unprovisioned_keyboard(self):
+        paired = f'Device {MAC}\n\tPaired: yes\n\tBlocked: no\n\tConnected: no\n'
+        with patch.object(keyboard_bt, 'load_addr', return_value=MAC), \
+                patch.object(keyboard_bt, 'wait_powered', return_value=True), \
+                patch.object(keyboard_bt, 'bt_info', side_effect=['', paired]), \
+                patch.object(keyboard_bt, 'auto_pair', return_value=True) as auto_pair, \
+                patch.object(keyboard_bt, 'connect_paired') as connect_paired:
+            keyboard_bt.detach_worker()
+        auto_pair.assert_called_once_with(MAC, require_attached=False, abort=None)
+        connect_paired.assert_called_once_with(MAC, abort=None)
+
+    def test_detach_worker_never_repairs_keyboard_removed_by_user(self):
+        keyboard_bt.mark_provisioned(MAC)
         with patch.object(keyboard_bt, 'load_addr', return_value=MAC), \
                 patch.object(keyboard_bt, 'wait_powered', return_value=True), \
                 patch.object(keyboard_bt, 'bt_info', return_value=''), \
+                patch.object(keyboard_bt, 'auto_pair') as auto_pair, \
                 patch.object(keyboard_bt, 'btctl') as btctl:
             keyboard_bt.detach_worker()
+        auto_pair.assert_not_called()
         btctl.assert_not_called()
 
     def test_detach_worker_respects_blocked_device(self):

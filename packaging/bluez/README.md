@@ -66,5 +66,13 @@ input: OnePlus Pad Pro Keyboard Touchpad ...
 hid-multitouch ...: input,hidraw0: BLUETOOTH HID v3.00 Keyboard [OnePlus Pad Pro Keyboard]
 ```
 
+After removing and re-pairing the keyboard (the first-time pairing path),
+BlueZ created the HOG uHID device as `0005:0000:0000.xxxx` because the
+deviceinfo PnP ID read failed; `HID_UNIQ=7c:6c:f0:b7:37:8d` was still present,
+the kernel log had no `item fetching failed`, and `hid-multitouch` bound it
+with the keyboard, consumer control and touchpad input nodes.
+`caihong-keyboard-bt` therefore matches the keyboard by `HID_UNIQ` rather than
+by the vendor/product part of the HID name.
+
 The `caihong-platform` packaging pipeline itself has not been rebuilt
 end-to-end with this script yet.

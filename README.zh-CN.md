@@ -25,7 +25,7 @@ root=PARTLABEL=linux rootfstype=ext4 rootwait rw
 | --- | --- | --- |
 | 显示、GPU | 基本正常 | 3000×2120 内屏、Adreno GPU、亮度调节；60/72/96/120 Hz 可无感切换，144 Hz 仍需黑屏模式切换。偶尔仍会出现小面积屏幕花屏。 |
 | 触摸与手写笔 | 正常 | 10 点触控、悬停、压感、绘画、休眠恢复、磁吸充电和首次自动配对已验证。 |
-| Pogo／蓝牙键盘 | 基本正常 | 顶部按键映射为 F1–F12，搜索键作为 Fn；在蓝牙设置中手动完成首次配对后，键盘会自动重连并保持蓝牙连接，磁吸收起时解绑该键盘的蓝牙 HID 驱动（只由 pogo 触点输出按键与触控板），取下后重新绑定，蓝牙输入立即可用、无需重连。标准 F 键优先可在工具箱切换；该模式下 Fn+F4 切换触控板，图标优先时两者互换。按键时触控板仍可能短暂停顿。 |
+| Pogo／蓝牙键盘 | 基本正常 | 顶部按键映射为 F1–F12，搜索键作为 Fn；键盘没有配对键，首次吸附到触点时会由守护进程通过蓝牙自动配对并信任，之后自动重连并保持蓝牙连接，磁吸收起时解绑该键盘的蓝牙 HID 驱动（只由 pogo 触点输出按键与触控板），取下后重新绑定，蓝牙输入立即可用、无需重连。标准 F 键优先可在工具箱切换；该模式下 Fn+F4 切换触控板，图标优先时两者互换。按键时触控板仍可能短暂停顿。 |
 | Wi-Fi | 基本正常 | 联网、硬件 MAC 和 STA/AP 并发可用；休眠恢复偶尔偏慢，BDF 目前使用兼容的厂商条目而非 Caihong 专属校准。 |
 | 蓝牙 | 正常 | 扫描、配对、BLE、HID 和手写笔电量可用。 |
 | 摄像头与闪光灯 | 基本正常 | 前后摄全分辨率 NV12 采集已切换到 SM8650 Camera ICP/BPS 硬件 ISP，并已接入 libcamera 与 GStreamer。软件 ISP 及其回退路径均已移除。自动曝光通过抽样输出亮度闭环调节传感器曝光/增益；场景自适应白平衡抽样低饱和度输出像素，在各传感器固定校准基础上调节 BPS 红/蓝增益。前摄 3264x2448、后摄 4208x3120 均已完成约 24 fps 的连续 80 帧验证。硬件 ISP 内部统计尚未开放。 |
@@ -254,7 +254,7 @@ root 权限。
 | `caihong-hardware-mac` | 启动时应用 WLAN 与蓝牙地址；优先使用手动配置或认证通过的原厂 NVRAM，读取失败时使用持久化备用地址。 |
 | `caihong-npu-info` | `sudo caihong-npu-info` 显示 CDSP 固件状态和 FastRPC 能力；`--self-test` 验证通用 v75 DSP 执行，`--htp-self-test` 验证浮点 QAIRT/QNN 图，`--htp-conv-self-test` 验证量化 Conv2d 并与 CPU 参考结果逐元素比较。 |
 | `caihong-bluetooth-autostart` | 启动时打开已经配置地址的蓝牙控制器。 |
-| `caihong-keyboard-bt` | 保持 Pogo 键盘蓝牙连接：通过 `HID_UNIQ` 将 HID 设备与 pogo 读出的地址对应，吸附时只解绑目标键盘的蓝牙 HID 驱动（只保留 pogo 输入，蓝牙链路不断开），取下后只恢复服务自己解绑的设备（记录保存在 `/var/lib/caihong-keyboard-bt`，服务重启或崩溃后不丢失）；自动重连仅限已配对且未被屏蔽的目标，首次配对由用户在蓝牙设置中确认，卡在 `InProgress` 时仅对目标做有限重试且不会重启 `bluetoothd`。由 systemd 服务运行。 |
+| `caihong-keyboard-bt` | 保持 Pogo 键盘蓝牙连接：通过 `HID_UNIQ` 将 HID 设备与 pogo 读出的地址对应，吸附时只解绑目标键盘的蓝牙 HID 驱动（只保留 pogo 输入，蓝牙链路不断开），取下后只恢复服务自己解绑的设备（记录保存在 `/var/lib/caihong-keyboard-bt`，服务重启或崩溃后不丢失）；从未配对过的键盘在吸附时（或取下窗口内兜底）自动扫描、配对并信任一次，地址记入 `/var/lib/caihong-keyboard-bt/provisioned`；被屏蔽的键盘不处理，之后在蓝牙设置中被移除的键盘不会再次自动配对；卡在 `InProgress` 时仅对目标做有限重试且不会重启 `bluetoothd`。由 systemd 服务运行。 |
 | `caihong-charge` | 使用 `status` / `health` 读取电池状态和固件健康数据；`sudo caihong-charge limit 75 80` 设置充电阈值，`sudo caihong-charge bypass on` / `off` 控制停充并保留适配器输入，不承诺电池完全隔离。 |
 | `caihong-autocharge` | 可选守护进程，通过切换停充把电量维持在设定的充电区间。使用 `sudo systemctl enable --now caihong-autocharge` 启用，并在 `/etc/caihong-autocharge.json` 中配置 `stop`、`resume` 和 `interval`；`--status` 显示当前判断。默认不启用，也不会修改 `caihong-charge` 已保存的阈值。 |
 | `caihong-pen-pair` | 使用通过 CPS8601 磁吸事件校验得到的地址配对手写笔，通常由 systemd 定时器调用。 |
