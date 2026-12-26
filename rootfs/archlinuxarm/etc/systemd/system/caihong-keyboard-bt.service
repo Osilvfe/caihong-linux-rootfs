@@ -1,0 +1,30 @@
+# SPDX-License-Identifier: GPL-2.0-only
+
+[Unit]
+Description=Caihong pogo keyboard Bluetooth link manager
+Wants=bluetooth.service caihong-bluetooth-autostart.service
+After=bluetooth.service caihong-bluetooth-autostart.service
+ConditionPathExists=/proc/device-tree/compatible
+
+[Service]
+Type=simple
+ExecStart=/usr/local/sbin/caihong-keyboard-bt
+StateDirectory=caihong-keyboard-bt
+StateDirectoryMode=0755
+RuntimeDirectory=caihong-keyboard-bt
+RuntimeDirectoryMode=0755
+Restart=on-failure
+RestartSec=3
+TimeoutStopSec=15
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictAddressFamilies=AF_UNIX AF_NETLINK
+RestrictSUIDSGID=yes
+LockPersonality=yes
+PrivateTmp=yes
+
+[Install]
+WantedBy=multi-user.target

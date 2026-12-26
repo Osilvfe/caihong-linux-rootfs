@@ -30,6 +30,7 @@ class NativePlatformPackageTests(unittest.TestCase):
                 'install-caihong-vaapi-stage.sh', 'install-caihong-libcamera-stage.sh',
                 'install-caihong-plasma-camera-stage.sh', 'install-caihong-qbootctl-stage.sh',
                 'install-caihong-ppd-stage.sh',
+                'install-caihong-bluez-stage.sh',
                 'install-caihong-ssc-stage.sh',
             ):
                 helper = scripts / name

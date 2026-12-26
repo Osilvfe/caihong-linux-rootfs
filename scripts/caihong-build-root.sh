@@ -180,6 +180,7 @@ case $distribution in
 			systemd-libs
 			glib2
 			glib2-devel
+			dbus
 			libgudev
 			libqmi
 			libqrtr-glib
@@ -241,6 +242,7 @@ case $distribution in
 			python3-ply
 			python3-pyyaml
 			glib2-devel
+			dbus-devel
 			gnutls-devel
 			libyaml-devel
 			libevent-devel

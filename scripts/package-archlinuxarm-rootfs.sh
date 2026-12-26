@@ -541,8 +541,10 @@ for path in \
 	usr/lib/libcamera.so.0.7 \
 	usr/lib/gstreamer-1.0/libgstlibcamera.so \
 	usr/local/sbin/qbootctl \
+	usr/lib/bluetooth/bluetoothd-caihong \
 	usr/share/caihong/vaapi-build-info \
 	usr/share/caihong/libcamera-build-info \
+	usr/share/caihong/bluez-build-info \
 	usr/share/caihong/plasma-camera-build-info; do
 	if [[ ! -e $rootfs/$path && ! -L $rootfs/$path ]]; then
 		echo "platform package did not provide /$path" >&2
@@ -568,6 +570,7 @@ systemctl --root="$rootfs" enable caihong-grow-rootfs.service
 systemctl --root="$rootfs" enable caihong-fix-kwin-brightness.service
 systemctl --root="$rootfs" enable caihong-clean-pogo-kde.service
 systemctl --root="$rootfs" enable caihong-keyboard.service
+systemctl --root="$rootfs" enable caihong-keyboard-bt.service
 systemctl --root="$rootfs" enable caihong-bluetooth-autostart.service
 systemctl --root="$rootfs" enable caihong-adbd.service
 "$chroot_tool" "$rootfs" "${chroot_env[@]}" \
