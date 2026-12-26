@@ -4,21 +4,30 @@
 
 The keyboard's BLE address is carried in the pogo power-on/heartbeat
 packets; the patched ``oneplus_pogo`` driver exposes it as the sysfs
-``bdaddr`` attribute next to ``attached``.
+``bdaddr`` attribute next to ``attached``.  The Bluetooth HID device
+created by BlueZ carries the same address in its uevent ``HID_UNIQ``.
 
 - While the keyboard is attached on the pogo pins: remember the address
-  and unbind the driver from the Bluetooth HID device.  The Bluetooth
-  link itself is left alone, so taking the keyboard off the pins works
-  without reconnecting; unbinding keeps the keys and touchpad coming only
-  from the pogo interface (no double input).
-- When the keyboard is detached: probe the HID device again so Bluetooth
-  input works right away.  If the keyboard is asleep or not connected
-  (and for a keyboard that is not paired yet), scan in short slices and
-  connect as soon as its advertisement is seen; a BlueZ connection
-  attempt that is stuck for too long is cleared by restarting bluetoothd.
+  and unbind the driver from the matching Bluetooth HID device.  The
+  Bluetooth link itself is left alone, so taking the keyboard off the pins
+  works without reconnecting; unbinding keeps the keys and touchpad coming
+  only from the pogo interface (no double input).
+- When the keyboard is detached: probe only the HID devices this service
+  unbound for that address, so Bluetooth input works right away without
+  affecting other keyboards or devices the user unbound themselves.  The
+  unbound devices are tracked in the persistent state directory
+  (/var/lib/caihong-keyboard-bt) so a restart or crash while attached does
+  not lose them, and a target HID device found unbound while attached is
+  adopted into that list.
+- Automatic reconnection is limited to the paired, unblocked target
+  keyboard.  Pairing is never automated: the user confirms the first
+  pairing in the Bluetooth settings.  A stuck connection attempt is
+  retried a limited number of times on that target only; bluetoothd is
+  never restarted because that would drop other devices (headphones, etc.).
 """
 
 import logging
+import os
 import re
 import subprocess
 import sys
@@ -31,8 +40,11 @@ RUN_DIR = Path("/run/caihong-keyboard-bt")
 RUN_ADDR = RUN_DIR / "addr"
 PERSIST_DIR = Path("/var/lib/caihong-keyboard-bt")
 PERSIST_ADDR = PERSIST_DIR / "addr"
+# Keep the unbound list in the persistent StateDirectory: /run is wiped when
+# the service stops or crashes, which would leave the keyboard HID device
+# unbound forever after the next detach.
+UNBOUND_FILE = PERSIST_DIR / "unbound"
 SERIAL_DEVICES = Path("/sys/bus/serial/devices")
-HID_DEVICES = Path("/sys/bus/hid/devices")
 POLL_SECONDS = 0.5
 STATE_DEBOUNCE_SECONDS = 1.0
 ATTACHED_GUARD_SECONDS = 5.0
@@ -41,7 +53,7 @@ SCAN_SLICE_SECONDS = 6.0
 SCAN_POLL_SECONDS = 0.5
 CONNECT_TIMEOUT_SECONDS = 15
 IDLE_RETRY_SECONDS = 20.0
-IN_PROGRESS_GRACE_SECONDS = 75.0
+MAX_IN_PROGRESS_ATTEMPTS = 3
 # sysfs name of the HID device created by the HOG profile (usb:v22D9p3869)
 KEYBOARD_HID_GLOB = "0005:22D9:3869.*"
 HID_DEVICES = Path("/sys/bus/hid/devices")
@@ -53,6 +65,9 @@ log = logging.getLogger("caihong-keyboard-bt")
 
 _worker_lock = threading.Lock()
 _worker_abort = None
+# Serializes the read-modify-write of UNBOUND_FILE between the main loop and
+# the detach worker thread.
+_state_lock = threading.Lock()
 
 
 def find_pogo_device():
@@ -145,89 +160,149 @@ def load_addr():
     return None
 
 
-def keyboard_hid_devices():
+def hid_uniq(dev):
+    """Return the Bluetooth address from a HID device's uevent (HID_UNIQ)."""
     try:
-        return sorted(HID_DEVICES.glob(KEYBOARD_HID_GLOB))
+        for line in (dev / "uevent").read_text(
+            encoding="ascii", errors="ignore"
+        ).splitlines():
+            if line.startswith("HID_UNIQ="):
+                mac = line.split("=", 1)[1].strip().upper()
+                return mac if MAC_RE.match(mac) else None
+    except OSError:
+        pass
+    return None
+
+
+def keyboard_hid_devices(mac):
+    """HID devices whose HID_UNIQ matches the target keyboard address."""
+    try:
+        devs = sorted(HID_DEVICES.glob(KEYBOARD_HID_GLOB))
     except OSError:
         return []
+    target = mac.upper() if mac else None
+    return [dev for dev in devs if target and hid_uniq(dev) == target]
 
 
-def keyboard_hid_ready():
-    """True once the keyboard's HID device exists and has a driver bound."""
-    for dev in keyboard_hid_devices():
+def keyboard_hid_ready(mac):
+    """True once the target keyboard's HID device exists and has a driver."""
+    for dev in keyboard_hid_devices(mac):
         if (dev / "driver").exists():
             return True
     return False
 
 
-def unbind_keyboard_hid():
-    """While attached on the pins: keep the BLE link, detach its HID driver.
+def load_unbound():
+    """Return the (mac, hid_name) pairs unbound by this service."""
+    try:
+        lines = UNBOUND_FILE.read_text(encoding="ascii").splitlines()
+    except OSError:
+        return set()
+    entries = set()
+    for line in lines:
+        parts = line.split(None, 1)
+        if len(parts) == 2 and MAC_RE.match(parts[0].upper()):
+            entries.add((parts[0].upper(), parts[1].strip()))
+    return entries
 
-    The keyboard stays connected over Bluetooth, so taking it off the pins
-    needs no reconnect at all; while it sits on the pins the pogo
-    interface is the only input source (no double key/touchpad events).
-    """
+
+def save_unbound(entries):
+    temporary = UNBOUND_FILE.with_name(UNBOUND_FILE.name + ".tmp")
+    try:
+        UNBOUND_FILE.parent.mkdir(parents=True, exist_ok=True)
+        temporary.write_text(
+            "".join(f"{mac} {name}\n" for mac, name in sorted(entries)),
+            encoding="ascii",
+        )
+        os.replace(temporary, UNBOUND_FILE)
+    except OSError as exc:
+        log.warning("cannot write %s: %s", UNBOUND_FILE, exc)
+
+
+def unbind_keyboard_hid(mac):
+    """While attached on the pins: keep the BLE link, detach target HID."""
+    if not mac:
+        return False
+    target = mac.upper()
     changed = False
-    for dev in keyboard_hid_devices():
-        try:
-            drv = (dev / "driver").readlink().name
-        except OSError:
-            continue  # already unbound
-        try:
-            (HID_DRIVERS / drv / "unbind").write_text(dev.name + "\n", encoding="ascii")
-            log.info("attached: unbound %s from %s (pogo input only)", dev.name, drv)
-            changed = True
-        except OSError as exc:
-            log.warning("cannot unbind %s from %s: %s", dev.name, drv, exc)
+    with _state_lock:
+        unbound = load_unbound()
+        for dev in keyboard_hid_devices(target):
+            key = (target, dev.name)
+            try:
+                drv = (dev / "driver").readlink().name
+            except OSError:
+                # Already unbound, e.g. by a previous service instance before
+                # a restart.  Track it so detaching still restores it.
+                if key not in unbound:
+                    unbound.add(key)
+                    changed = True
+                    log.info("attached: %s (%s) already unbound; tracking it",
+                             dev.name, target)
+                continue
+            try:
+                (HID_DRIVERS / drv / "unbind").write_text(dev.name + "\n", encoding="ascii")
+                log.info("attached: unbound %s (%s) from %s (pogo input only)",
+                         dev.name, target, drv)
+                if key not in unbound:
+                    unbound.add(key)
+                    changed = True
+            except OSError as exc:
+                log.warning("cannot unbind %s from %s: %s", dev.name, drv, exc)
+        if changed:
+            save_unbound(unbound)
     return changed
 
 
-def bind_keyboard_hid():
-    """Detached: let the kernel bind the HID driver so BLE input works."""
+def bind_keyboard_hid(mac):
+    """Detached: restore only the HID devices this service unbound for mac."""
+    if not mac:
+        return False
+    target = mac.upper()
     changed = False
-    for dev in keyboard_hid_devices():
-        if (dev / "driver").exists():
-            continue
+    with _state_lock:
+        unbound = load_unbound()
+        for dev in keyboard_hid_devices(target):
+            key = (target, dev.name)
+            if key not in unbound:
+                continue
+            if (dev / "driver").exists():
+                unbound.discard(key)
+                changed = True
+                continue
+            try:
+                HID_PROBE.write_text(dev.name + "\n", encoding="ascii")
+                log.info("detached: bound %s (%s) (Bluetooth input active)",
+                         dev.name, target)
+                unbound.discard(key)
+                changed = True
+            except OSError as exc:
+                log.warning("cannot bind %s: %s", dev.name, exc)
+        # A Bluetooth reconnect can recreate the HID device under a new
+        # instance name; records for devices that no longer exist are stale.
         try:
-            HID_PROBE.write_text(dev.name + "\n", encoding="ascii")
-            log.info("detached: bound %s (Bluetooth input active)", dev.name)
-            changed = True
-        except OSError as exc:
-            log.warning("cannot bind %s: %s", dev.name, exc)
+            present = {dev.name for dev in HID_DEVICES.glob(KEYBOARD_HID_GLOB)}
+        except OSError:
+            present = None
+        if present is not None:
+            for entry in [item for item in unbound
+                          if item[0] == target and item[1] not in present]:
+                unbound.discard(entry)
+                changed = True
+        if changed:
+            save_unbound(unbound)
     return changed
 
 
 def link_ready(mac, timeout=6.0):
-    """Wait until the Bluetooth link is up and HID input is usable.
-
-    A BlueZ "Connected: yes" alone is not enough: a half-set-up link
-    (connected but HOG never creating the HID device) is not usable.
-    """
+    """Wait until the Bluetooth link is up and the target HID input is usable."""
     deadline = time.monotonic() + timeout
     while True:
-        if "Connected: yes" in bt_info(mac) and keyboard_hid_ready():
+        if "Connected: yes" in bt_info(mac) and keyboard_hid_ready(mac):
             return True
         if time.monotonic() >= deadline:
             return False
         time.sleep(0.5)
-
-
-def restart_bluetooth(timeout=30, confirm=20.0):
-    """Restart bluetoothd to clear a stuck connection attempt."""
-    log.warning("restarting bluetoothd to clear a stuck connection attempt")
-    try:
-        subprocess.run(
-            ["systemctl", "restart", "bluetooth"],
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-            timeout=timeout,
-            check=False,
-        )
-    except (OSError, subprocess.TimeoutExpired) as exc:
-        log.warning("cannot restart bluetooth: %s", exc)
-        return False
-    time.sleep(2.0)
-    return wait_powered(confirm)
 
 
 def scan_log():
@@ -289,20 +364,22 @@ def scan_for_keyboard(mac, seconds, abort=None):
 
 
 def connect_now(mac):
-    """Run one connect attempt.
+    """Run one connect attempt on the target only.
 
     Returns "connected", "in-progress" (BlueZ still holds a pending
     connection attempt for the keyboard) or "failed".
     """
-    if "Blocked: yes" in bt_info(mac):
-        btctl("unblock", mac, timeout=8)
-        time.sleep(0.5)
     res = btctl("connect", mac, timeout=CONNECT_TIMEOUT_SECONDS)
     if link_ready(mac, 6.0):
         log.info("keyboard %s connected", mac)
         return "connected"
-    output = "" if res is None else (res.stdout + res.stderr).strip()
-    detail = output.splitlines()[-1][-160:] if output else "timed out"
+    if res is None:
+        # bluetoothctl timed out (or could not run): the request may still
+        # be pending in bluetoothd, so count it like an InProgress reply.
+        log.info("detached: connect %s gave no reply; treating as pending", mac)
+        return "in-progress"
+    output = (res.stdout + res.stderr).strip()
+    detail = output.splitlines()[-1][-160:] if output else "no output"
     if "in progress" in output.lower():
         log.info("detached: connect %s pending in bluetoothd (%s)", mac, detail)
         return "in-progress"
@@ -310,11 +387,11 @@ def connect_now(mac):
     return "failed"
 
 
-def pair_and_connect(mac, window=DETACH_WINDOW_SECONDS, abort=None):
-    """Wait up to ``window`` seconds for the keyboard to wake, then connect."""
+def connect_paired(mac, window=DETACH_WINDOW_SECONDS, abort=None):
+    """Wait up to ``window`` seconds for the paired keyboard to reconnect."""
     log.info("detached: waiting for paired keyboard %s", mac)
     deadline = time.monotonic() + window
-    in_progress_since = None
+    in_progress_attempts = 0
     while True:
         if abort is not None and abort.is_set():
             return
@@ -322,11 +399,14 @@ def pair_and_connect(mac, window=DETACH_WINDOW_SECONDS, abort=None):
             log.info("keyboard re-attached; not connecting %s", mac)
             return
         info = bt_info(mac)
-        if "Blocked: yes" in info:
-            btctl("unblock", mac, timeout=8)
-            time.sleep(0.5)
-            info = bt_info(mac)
+        if not info or "Blocked: yes" in info or "Paired: yes" not in info:
+            log.info("detached: keyboard %s is blocked, unpaired or forgotten; "
+                     "leaving it alone", mac)
+            return
         if "Connected: yes" in info:
+            # The link can be up before its HID device is bound (for example
+            # our own unbind survived a daemon restart); restore it first.
+            bind_keyboard_hid(mac)
             if link_ready(mac, 8.0):
                 log.info("keyboard %s connected", mac)
                 return
@@ -343,10 +423,12 @@ def pair_and_connect(mac, window=DETACH_WINDOW_SECONDS, abort=None):
         if keyboard_attached():
             log.info("keyboard re-attached; not connecting %s", mac)
             return
-        if "Connected: yes" in bt_info(mac) and link_ready(mac, 8.0):
+        if "Connected: yes" in bt_info(mac):
             # The keyboard may also connect to the host by itself.
-            log.info("keyboard %s connected", mac)
-            return
+            bind_keyboard_hid(mac)
+            if link_ready(mac, 8.0):
+                log.info("keyboard %s connected", mac)
+                return
         if seen:
             log.info("detached: keyboard %s advertising, connecting", mac)
         # Even without a seen advertisement try to connect: the keyboard
@@ -355,66 +437,18 @@ def pair_and_connect(mac, window=DETACH_WINDOW_SECONDS, abort=None):
         if result == "connected":
             return
         if result == "in-progress":
-            now = time.monotonic()
-            if in_progress_since is None:
-                in_progress_since = now
-            elif now - in_progress_since >= IN_PROGRESS_GRACE_SECONDS:
-                if not restart_bluetooth():
-                    return
-                in_progress_since = None
+            in_progress_attempts += 1
+            if in_progress_attempts >= MAX_IN_PROGRESS_ATTEMPTS:
+                log.warning("keyboard %s connect stuck in InProgress after %d attempts; "
+                            "leaving bluetoothd untouched", mac, in_progress_attempts)
+                return
         else:
-            in_progress_since = None
+            in_progress_attempts = 0
     if link_ready(mac, 2.0):
         log.info("keyboard %s connected", mac)
     else:
         log.warning("keyboard %s did not connect within %d s; "
                     "press a key to wake it", mac, int(window))
-
-
-def auto_pair(mac):
-    log.info("detached: %s is not paired yet, scanning to auto-pair", mac)
-    if not wait_powered(15.0):
-        log.warning("Bluetooth is not powered; cannot scan for %s", mac)
-        return
-    btctl("unblock", mac, timeout=8)
-    time.sleep(1.0)
-    scan = subprocess.Popen(
-        ["bluetoothctl", "--timeout", "25", "scan", "on"],
-        stdout=subprocess.DEVNULL,
-        stderr=subprocess.DEVNULL,
-    )
-    found = False
-    try:
-        deadline = time.monotonic() + 22.0
-        while time.monotonic() < deadline:
-            if keyboard_attached():
-                log.info("keyboard re-attached; stopping scan for %s", mac)
-                return
-            if bt_info(mac):
-                found = True
-                break
-            time.sleep(0.5)
-    finally:
-        scan.terminate()
-        try:
-            scan.wait(timeout=3)
-        except subprocess.TimeoutExpired:
-            scan.kill()
-    if not found:
-        log.warning("keyboard %s did not advertise within 22 s", mac)
-        return
-    log.info("found keyboard %s; pairing and trusting", mac)
-    btctl("trust", mac, timeout=8)
-    res = btctl("--agent", "NoInputNoOutput", "pair", mac, timeout=25)
-    output = "" if res is None else (res.stdout + res.stderr)
-    if res is None or (res.returncode != 0 and
-                       "AlreadyExists" not in output and
-                       "Already Exists" not in output and
-                       "Pairing successful" not in output):
-        log.warning("pair %s failed: %s", mac, output.strip()[-300:])
-        return
-    log.info("pair %s succeeded", mac)
-    pair_and_connect(mac)
 
 
 def detach_worker(abort=None):
@@ -428,14 +462,22 @@ def detach_worker(abort=None):
     if abort is not None and abort.is_set():
         return
     info = bt_info(mac)
-    if "Paired: yes" in info:
-        if "Connected: yes" not in info:
-            pair_and_connect(mac, abort=abort)
-        else:
-            # Link is already up: make sure its HID input is bound.
-            bind_keyboard_hid()
+    if not info:
+        log.info("detached: keyboard %s is not known to BlueZ; "
+                 "pair it manually in Bluetooth settings", mac)
         return
-    auto_pair(mac)
+    if "Blocked: yes" in info:
+        log.info("detached: keyboard %s is blocked by the user; not reconnecting", mac)
+        return
+    if "Paired: yes" not in info:
+        log.info("detached: keyboard %s is not paired; "
+                 "pair it manually in Bluetooth settings", mac)
+        return
+    if "Connected: yes" not in info:
+        connect_paired(mac, abort=abort)
+    else:
+        # Link is already up: make sure its HID input is bound.
+        bind_keyboard_hid(mac)
 
 
 def stop_worker():
@@ -531,7 +573,7 @@ def main():
                 log.info("keyboard attached")
             else:
                 log.info("keyboard detached")
-                bind_keyboard_hid()
+                bind_keyboard_hid(mac or load_addr())
                 last_worker = now
                 start_worker()
             attached = transition
@@ -539,19 +581,23 @@ def main():
             log.info("attached: keyboard BLE address %s", mac)
             save_addr(mac)
             handled_mac = mac
-            unbind_keyboard_hid()
+            unbind_keyboard_hid(mac)
             last_guard = now
         elif attached and mac and now - last_guard >= ATTACHED_GUARD_SECONDS:
-            unbind_keyboard_hid()
+            unbind_keyboard_hid(mac)
             last_guard = now
         elif not attached and not worker_running() and now - last_worker >= IDLE_RETRY_SECONDS:
             # The worker gave up (window elapsed) or the link dropped after
             # it finished: keep watching for the keyboard to wake up.
+            target = mac or load_addr()
             last_worker = now
-            healthy = bool(mac) and "Connected: yes" in bt_info(mac) and keyboard_hid_ready()
+            healthy = (bool(target) and "Connected: yes" in bt_info(target)
+                       and keyboard_hid_ready(target))
             if not healthy:
-                log.info("detached: not connected; checking again")
-                start_worker()
+                info = bt_info(target) if target else ""
+                if "Blocked: yes" not in info and "Paired: yes" in info:
+                    log.info("detached: not connected; checking again")
+                    start_worker()
         time.sleep(POLL_SECONDS)
 
 
