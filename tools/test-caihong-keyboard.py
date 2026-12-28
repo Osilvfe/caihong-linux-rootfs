@@ -36,6 +36,7 @@ class DefaultKeyboardTests(unittest.TestCase):
         self.node = {'controls': controls, 'event': event, 'address': 'AA:BB:CC:DD:EE:FF'}
         self.bluez = Mock()
         self.bluez.keyboard_characteristic.return_value = '/keyboard/command'
+        self.real_keyboard_nodes = keyboard_module.keyboard_nodes
         nodes = patch.object(keyboard_module, 'keyboard_nodes', return_value=[self.node])
         pogo = patch.object(keyboard_module, 'pogo_node', return_value=None)
         self.nodes = nodes.start()
@@ -48,6 +49,61 @@ class DefaultKeyboardTests(unittest.TestCase):
         service.companion = Mock()
         service.companion.running.return_value = False
         return service
+
+    def add_keyboard_node(self, event, hid_device, identity, name, uniq, controls=True, gate=True):
+        hid_dir = self.root / 'sys/devices/virtual/misc/uhid' / hid_device
+        input_dir = hid_dir / 'input' / f'input{event}'
+        (input_dir / 'id').mkdir(parents=True)
+        for field, value in zip(('bustype', 'vendor', 'product'), identity):
+            (input_dir / 'id' / field).write_text(value + '\n')
+        (input_dir / 'name').write_text(name + '\n')
+        (input_dir / 'uniq').write_text(uniq + '\n')
+        if controls:
+            oneplus = hid_dir / 'oneplus'
+            oneplus.mkdir(exist_ok=True)
+            if gate:
+                (oneplus / 'f4_compensation').write_text('0\n')
+            (oneplus / 'media_keys').write_text('0\n')
+        event_dir = input_dir / f'event{event}'
+        event_dir.mkdir()
+        (event_dir / 'device').symlink_to('..')
+        link = self.root / 'sys/class/input' / f'event{event}'
+        link.parent.mkdir(parents=True, exist_ok=True)
+        link.symlink_to(event_dir)
+        return hid_dir
+
+    def test_repaired_keyboard_without_pnp_id_is_recognised(self):
+        hid_dir = self.add_keyboard_node(20, '0005:0000:0000.0003', ('0005', '0000', '0000'),
+                                         'OnePlus Pad Pro Keyboard', '7c:6c:f0:b7:37:8d')
+        self.add_keyboard_node(21, '0005:0000:0000.0003', ('0005', '0000', '0000'),
+                               'OnePlus Pad Pro Keyboard Touchpad', '7c:6c:f0:b7:37:8d')
+        self.add_keyboard_node(22, '0005:0000:0000.0003', ('0005', '0000', '0000'),
+                               'OnePlus Pad Pro Keyboard Consumer Control', '7c:6c:f0:b7:37:8d')
+        self.assertEqual(self.real_keyboard_nodes(self.paths), [{
+            'event': self.root / 'dev/input/event20',
+            'controls': hid_dir / 'oneplus',
+            'address': '7C:6C:F0:B7:37:8D',
+        }])
+
+    def test_unset_pnp_keyboard_requires_name_and_kernel_controls(self):
+        self.add_keyboard_node(20, '0005:0000:0000.0003', ('0005', '0000', '0000'),
+                               'OnePlus Pad Pro Keyboard', '7c:6c:f0:b7:37:8d', controls=False)
+        self.add_keyboard_node(21, '0005:0000:0000.0004', ('0005', '0000', '0000'),
+                               'OnePlus Pad Pro Keyboard', '7c:6c:f0:b7:37:8d', gate=False)
+        self.add_keyboard_node(22, '0005:0000:0000.0005', ('0005', '0000', '0000'),
+                               'Other Multitouch Keyboard', '7c:6c:f0:b7:37:8d')
+        self.add_keyboard_node(23, '0005:0000:0000.0002', ('0005', '0000', '0000'),
+                               'OnePlus Pencil Pro Keyboard', 'f8:6f:de:13:57:74')
+        self.assertEqual(self.real_keyboard_nodes(self.paths), [])
+
+    def test_keyboard_with_pnp_id_is_still_recognised(self):
+        hid_dir = self.add_keyboard_node(10, '0005:22D9:3869.0001', ('0005', '22d9', '3869'),
+                                         'OnePlus Pad Pro Keyboard', '7c:6c:f0:b7:37:8d')
+        self.assertEqual(self.real_keyboard_nodes(self.paths), [{
+            'event': self.root / 'dev/input/event10',
+            'controls': hid_dir / 'oneplus',
+            'address': '7C:6C:F0:B7:37:8D',
+        }])
 
     def test_default_has_no_compensation_preference(self):
         service = self.service()
@@ -72,12 +128,14 @@ class DefaultKeyboardTests(unittest.TestCase):
         pogo = self.root / 'pogo'
         pogo.mkdir()
         (pogo / 'attached').write_text('1\n')
+        (pogo / 'media_keys').write_text('1\n')
         self.pogo.return_value = pogo
         service = self.service()
         service.monitor()
         service.companion.stop.assert_called_once_with()
         service.companion.start.assert_not_called()
         self.bluez.write.assert_not_called()
+        self.assertEqual((pogo / 'media_keys').read_text().strip(), '0')
 
     def test_disconnected_keyboard_is_not_reconnected(self):
         self.nodes.return_value = []
@@ -150,6 +208,44 @@ class DefaultKeyboardTests(unittest.TestCase):
         service.set_touchpad(False)
         self.assertEqual((pogo / 'touchpad_enabled').read_text().strip(), '0')
         service.companion.set_target.assert_not_called()
+
+    def test_attached_pogo_receives_saved_media_preference(self):
+        pogo = self.root / 'pogo'
+        pogo.mkdir()
+        (pogo / 'attached').write_text('1\n')
+        (pogo / 'media_keys').write_text('0\n')
+        self.pogo.return_value = pogo
+        preferences = self.paths.path('/var/lib/caihong-keyboard/preferences.json')
+        preferences.parent.mkdir(parents=True)
+        preferences.write_text('{"media_keys": true}\n')
+        service = self.service()
+        service.monitor()
+        self.assertEqual((pogo / 'media_keys').read_text().strip(), '1')
+        service.companion.stop.assert_called_once_with()
+
+    def test_media_preference_updates_attached_pogo(self):
+        pogo = self.root / 'pogo'
+        pogo.mkdir()
+        (pogo / 'attached').write_text('1\n')
+        (pogo / 'media_keys').write_text('0\n')
+        self.pogo.return_value = pogo
+        service = self.service()
+        service.set_media_keys(True)
+        self.assertEqual((pogo / 'media_keys').read_text().strip(), '1')
+        service.set_media_keys(False)
+        self.assertEqual((pogo / 'media_keys').read_text().strip(), '0')
+        service.companion.set_target.assert_not_called()
+
+    def test_media_preference_tolerates_pogo_without_media_control(self):
+        pogo = self.root / 'pogo'
+        pogo.mkdir()
+        (pogo / 'attached').write_text('1\n')
+        self.pogo.return_value = pogo
+        service = self.service()
+        service.monitor()
+        service.set_media_keys(True)
+        self.assertTrue(service.media_keys)
+        service.companion.start.assert_not_called()
 
     def companion(self):
         return keyboard_module.KeyboardCompanion(self.paths, self.bluez)

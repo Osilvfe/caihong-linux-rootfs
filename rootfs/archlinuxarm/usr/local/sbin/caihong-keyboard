@@ -51,22 +51,35 @@ def number(path):
         return None
 
 
+KEYBOARD_NAME = 'OnePlus Pad Pro Keyboard'
+# The Bluetooth HOG uHID device normally carries the keyboard's PnP ID
+# (0005:22d9:3869).  After a fresh pairing BlueZ can create it before the PnP
+# ID has been read, so vendor/product stay 0000:0000; the kernel's OnePlus
+# HID support recognises that device by its HID product name and still
+# creates the oneplus/ control directory.
+KEYBOARD_IDENTITY = ('0005', '22d9', '3869')
+UNSET_PNP_IDENTITY = ('0005', '0000', '0000')
+KEYBOARD_HID_PREFIXES = ('0005:22D9:3869.', '0005:0000:0000.')
+
+
 def keyboard_nodes(paths):
     found = []
     for node in paths.path('/sys/class/input').glob('event*'):
         device = node / 'device'
         identity = tuple(text(device / 'id' / field) for field in ('bustype', 'vendor', 'product'))
-        if identity != ('0005', '22d9', '3869'):
+        if identity not in (KEYBOARD_IDENTITY, UNSET_PNP_IDENTITY):
             continue
         name = text(device / 'name') or ''
         if 'Touchpad' in name or 'Consumer Control' in name:
+            continue
+        if identity == UNSET_PNP_IDENTITY and name != KEYBOARD_NAME:
             continue
         address = (text(device / 'uniq') or '').upper()
         if not re.fullmatch(r'(?:[0-9A-F]{2}:){5}[0-9A-F]{2}', address):
             continue
         resolved = device.resolve()
         controls = [parent / 'oneplus' for parent in (resolved, *resolved.parents)
-                    if parent.name.startswith('0005:22D9:3869.')
+                    if parent.name.startswith(KEYBOARD_HID_PREFIXES)
                     and (parent / 'oneplus/f4_compensation').is_file()]
         if len(controls) == 1:
             found.append({'event': paths.path('/dev/input') / node.name,
@@ -79,6 +92,17 @@ def pogo_node(paths):
              if 'DRIVER=oneplus-pogo' in (text(node / 'uevent') or '').splitlines()
              and (node / 'attached').is_file()]
     return found[0] if len(found) == 1 else None
+
+
+def pogo_media_keys(pogo, enabled):
+    if pogo is None:
+        return
+    path = pogo / 'media_keys'
+    if not path.is_file():
+        return
+    value = str(int(enabled))
+    if text(path) != value:
+        path.write_text(value + '\n')
 
 
 def touchpad_command(enabled):
@@ -279,6 +303,8 @@ class Service:
         try:
             pogo = pogo_node(self.paths)
             attached = pogo and number(pogo / 'attached') == 1
+            if attached:
+                pogo_media_keys(pogo, self.media_keys)
             nodes = keyboard_nodes(self.paths)
             if self.suspended or attached or len(nodes) != 1:
                 self.companion.stop()
@@ -315,6 +341,9 @@ class Service:
             os.fsync(stream.fileno())
         temporary.replace(self.preferences)
         self.media_keys = enabled
+        pogo = pogo_node(self.paths)
+        if pogo and number(pogo / 'attached') == 1:
+            pogo_media_keys(pogo, enabled)
         nodes = keyboard_nodes(self.paths)
         if len(nodes) == 1:
             (nodes[0]['controls'] / 'media_keys').write_text(str(int(enabled)) + '\n')
