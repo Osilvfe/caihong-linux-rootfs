@@ -247,6 +247,42 @@ class DefaultKeyboardTests(unittest.TestCase):
         self.assertTrue(service.media_keys)
         service.companion.start.assert_not_called()
 
+    def test_media_preference_updates_detached_pogo(self):
+        pogo = self.root / 'pogo'
+        pogo.mkdir()
+        (pogo / 'attached').write_text('0\n')
+        (pogo / 'media_keys').write_text('0\n')
+        self.pogo.return_value = pogo
+        service = self.service()
+        service.set_media_keys(True)
+        self.assertEqual((pogo / 'media_keys').read_text().strip(), '1')
+        service.set_media_keys(False)
+        self.assertEqual((pogo / 'media_keys').read_text().strip(), '0')
+
+    def test_detached_pogo_receives_saved_media_preference(self):
+        pogo = self.root / 'pogo'
+        pogo.mkdir()
+        (pogo / 'attached').write_text('0\n')
+        (pogo / 'media_keys').write_text('0\n')
+        self.pogo.return_value = pogo
+        preferences = self.paths.path('/var/lib/caihong-keyboard/preferences.json')
+        preferences.parent.mkdir(parents=True)
+        preferences.write_text('{"media_keys": true}\n')
+        service = self.service()
+        service.monitor()
+        self.assertEqual((pogo / 'media_keys').read_text().strip(), '1')
+
+    def test_detached_pogo_without_media_control_is_tolerated(self):
+        pogo = self.root / 'pogo'
+        pogo.mkdir()
+        (pogo / 'attached').write_text('0\n')
+        self.pogo.return_value = pogo
+        service = self.service()
+        service.monitor()
+        service.set_media_keys(True)
+        self.assertEqual(service.media_keys, True)
+        self.assertFalse(service.status()['pogo_attached'])
+
     def companion(self):
         return keyboard_module.KeyboardCompanion(self.paths, self.bluez)
 

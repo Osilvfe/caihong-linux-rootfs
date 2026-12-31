@@ -302,9 +302,8 @@ class Service:
     def monitor(self):
         try:
             pogo = pogo_node(self.paths)
+            pogo_media_keys(pogo, self.media_keys)
             attached = pogo and number(pogo / 'attached') == 1
-            if attached:
-                pogo_media_keys(pogo, self.media_keys)
             nodes = keyboard_nodes(self.paths)
             if self.suspended or attached or len(nodes) != 1:
                 self.companion.stop()
@@ -341,9 +340,7 @@ class Service:
             os.fsync(stream.fileno())
         temporary.replace(self.preferences)
         self.media_keys = enabled
-        pogo = pogo_node(self.paths)
-        if pogo and number(pogo / 'attached') == 1:
-            pogo_media_keys(pogo, enabled)
+        pogo_media_keys(pogo_node(self.paths), enabled)
         nodes = keyboard_nodes(self.paths)
         if len(nodes) == 1:
             (nodes[0]['controls'] / 'media_keys').write_text(str(int(enabled)) + '\n')
