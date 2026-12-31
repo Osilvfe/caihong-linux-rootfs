@@ -127,10 +127,16 @@ if [ "$#" -gt 0 ]; then
 	# Fall back to the LED sysfs interface when the V4L2 nodes fail.
 fi
 
+sysfs_ok=0
 for node in $(sysfs_flash_nodes); do
 	if [ "$command" = on ]; then
 		printf '%s\n' $((requested_level * 255 / 100)) >"$node/brightness"
 	else
 		printf '0\n' >"$node/brightness"
 	fi
+	sysfs_ok=1
 done
+if [ "$sysfs_ok" != 1 ]; then
+	echo 'caihong-flashlight: no flash device available' >&2
+	exit 1
+fi
