@@ -107,6 +107,8 @@ if [ "$distribution" = archlinuxarm ] || [ "$distribution" = armada ]; then
 	"$project_dir/scripts/install-caihong-utilities-stage.sh" "$stage"
 	CAIHONG_BUILD_ROOT="$build_root" \
 	"$project_dir/scripts/install-caihong-ppd-stage.sh" "$stage"
+	CAIHONG_BUILD_ROOT="$build_root" \
+	"$project_dir/scripts/install-caihong-bluez-stage.sh" "$stage"
 fi
 
 (

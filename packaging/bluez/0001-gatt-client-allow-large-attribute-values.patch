@@ -1,0 +1,121 @@
+# Subject: shared/gatt-client: allow oversized HID Report Map reads
+# Applied by scripts/install-caihong-bluez-stage.sh before building bluez 5.88.
+#
+# BlueZ's GATT client caps every read at BT_ATT_MAX_VALUE_LEN (512 bytes,
+# src/shared/att-types.h).  The OnePlus Pad Pro keyboard (OPK2402) answers the
+# HID Report Map read with a 516-byte ATT Read Response (MTU 517).  The map
+# was cut to 512 bytes, hid-multitouch then failed to parse the last item
+# ("item fetching failed at offset 511/512") and the keyboard connected over
+# Bluetooth without creating any input device.
+#
+# Scope the workaround to the HID Report Map characteristic (0x2A4B): other
+# attributes keep the stock 512-byte limit.  Only when a Report Map long read
+# has already accumulated more than 512 bytes may a trailing Read Blob
+# "Invalid Offset" response be treated as the end of the attribute; errors on
+# the first (or any earlier) read are still reported to the caller.
+#
+--- a/src/shared/gatt-client.c
++++ b/src/shared/gatt-client.c
+@@ -2998,17 +2998,53 @@
+ 	return req->id;
+ }
+ 
++/* Only the HID Report Map (0x2A4B) of the OnePlus Pad Pro pogo keyboard
++ * exceeds BlueZ's 512-byte BT_ATT_MAX_VALUE_LEN (516 bytes on OPK2402).
++ * Allow a longer long-read for that characteristic alone.
++ */
++#define HOG_REPORT_MAP_UUID 0x2A4B
++#define BT_ATT_HID_REPORT_MAP_MAX_LEN 4096
++
++static bool is_hid_report_map(struct bt_gatt_client *client,
++							uint16_t value_handle)
++{
++	struct gatt_db_attribute *attr;
++	const bt_uuid_t *uuid;
++	bt_uuid_t report_map_uuid;
++
++	if (!client || !client->db)
++		return false;
++
++	attr = gatt_db_get_attribute(client->db, value_handle);
++	if (!attr)
++		return false;
++
++	uuid = gatt_db_attribute_get_type(attr);
++	if (!uuid)
++		return false;
++
++	bt_uuid16_create(&report_map_uuid, HOG_REPORT_MAP_UUID);
++	return bt_uuid_cmp(uuid, &report_map_uuid) == 0;
++}
++
+ struct read_long_op {
+ 	struct bt_gatt_client *client;
+ 	int ref_count;
+ 	uint16_t value_handle;
+ 	uint16_t offset;
+ 	struct iovec iov;
++	bool hid_report_map;
+ 	bt_gatt_client_read_callback_t callback;
+ 	void *user_data;
+ 	bt_gatt_client_destroy_func_t destroy;
+ };
+ 
++static uint16_t read_long_max_len(const struct read_long_op *op)
++{
++	return op->hid_report_map ? BT_ATT_HID_REPORT_MAP_MAX_LEN :
++						BT_ATT_MAX_VALUE_LEN;
++}
++
+ static void destroy_read_long_op(void *data)
+ {
+ 	struct read_long_op *op = data;
+@@ -3024,10 +3060,11 @@
+ 								uint16_t len)
+ {
+ 	void *buf;
++	uint16_t max_len = read_long_max_len(op);
+ 
+ 	/* Truncate if the data would exceed maximum length */
+-	if (op->offset + len > BT_ATT_MAX_VALUE_LEN)
+-		len = BT_ATT_MAX_VALUE_LEN - op->offset;
++	if (op->offset + len > max_len)
++		len = max_len - op->offset;
+ 
+ 	buf = realloc(op->iov.iov_base, op->iov.iov_len + len);
+ 	if (!buf)
+@@ -3054,6 +3091,17 @@
+ 	if (opcode == BT_ATT_OP_ERROR_RSP) {
+ 		success = false;
+ 		att_ecode = process_error(pdu, length);
++		/* Some HID devices return Invalid Offset to the Read Blob
++		 * following the last chunk of an oversized Report Map.
++		 * Accept it as end-of-value only for the Report Map and only
++		 * after data past the stock 512-byte limit has been read.
++		 */
++		if (op->hid_report_map && op->offset &&
++				op->iov.iov_len > BT_ATT_MAX_VALUE_LEN &&
++				att_ecode == BT_ATT_ERROR_INVALID_OFFSET) {
++			att_ecode = 0;
++			goto success;
++		}
+ 		goto done;
+ 	}
+ 
+@@ -3072,7 +3120,7 @@
+ 		goto done;
+ 	}
+ 
+-	if (op->offset >= BT_ATT_MAX_VALUE_LEN)
++	if (op->offset >= read_long_max_len(op))
+ 		goto success;
+ 
+ 	if (length >= bt_att_get_mtu(op->client->att) - 1) {
+@@ -3131,6 +3179,7 @@
+ 	op->client = client;
+ 	op->value_handle = value_handle;
+ 	op->offset = offset;
++	op->hid_report_map = is_hid_report_map(client, value_handle);
+ 	op->callback = callback;
+ 	op->user_data = user_data;
+ 	op->destroy = destroy;

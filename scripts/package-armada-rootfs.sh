@@ -198,7 +198,8 @@ enable_unit()
 for unit in NetworkManager.service bluetooth.service power-profiles-daemon.service \
 	caihong-adbd.service \
 	caihong-grow-rootfs.service caihong-fix-kwin-brightness.service \
-	caihong-clean-pogo-kde.service caihong-keyboard.service caihong-bluetooth-autostart.service \
+	caihong-clean-pogo-kde.service caihong-keyboard.service caihong-keyboard-bt.service \
+	caihong-bluetooth-autostart.service \
 	caihong-bluetooth-late-autostart.timer \
 	caihong-hardware-mac.service caihong-mark-boot-successful.service \
 	caihong-ssc.service caihong-pen-autoconnect.timer \
