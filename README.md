@@ -402,6 +402,15 @@ it is not a boot-time service or timer.
 On an AArch64 host, install native GCC, Python 3, bsdtar, zstd, kmod,
 alsa-utils, e2fsprogs and Android sparse-image tools (`img2simg`). On other
 architectures, also install an AArch64 cross compiler and QEMU user emulation.
+
+The 7.4 kernel builds Binder and binderfs into the kernel. Install Rust 1.85
+or later, matching `rust-src`, `bindgen` 0.71.1 or later, and libclang.
+On Arch Linux use `rust rust-src rust-bindgen clang`; with an existing rustup
+installation, add the sources with `rustup component add rust-src`. The build
+script checks `make rustavailable` first. After boot, check for Binder with
+`grep -w binder /proc/filesystems`. Applications create their own devices via
+`binder-control`; there is no separate `binder_linux` module to load.
+
 The scripts select the native or cross toolchain automatically:
 
 ```sh

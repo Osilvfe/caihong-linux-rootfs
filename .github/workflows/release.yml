@@ -41,11 +41,13 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y \
-            alsa-utils android-sdk-libsparse-utils bc bison build-essential \
+            alsa-utils android-sdk-libsparse-utils bc bindgen-0.71 bison build-essential \
             ccache curl dwarves e2fsprogs flex git kmod libarchive-tools \
             libegl-dev libelf-dev libgbm-dev libgles-dev libdrm-dev \
             libssl-dev libva-dev meson ninja-build pkg-config python3 rpm \
             rsync shellcheck skopeo umoci zstd
+          rustup component add rust-src
+          echo /usr/lib/bindgen-0.71/bin >> "$GITHUB_PATH"
 
       - name: Restore package downloads
         uses: actions/cache@v4

@@ -397,7 +397,16 @@ SDDM；管理员已选择其他显示管理器时保留原选择。全新镜像�
 
 在 AArch64 主机上安装原生 GCC、Python 3、bsdtar、zstd、kmod、alsa-utils、
 e2fsprogs 和 Android sparse 镜像工具（`img2simg`）；其他架构还需要 AArch64
-交叉编译器和 QEMU user-mode。脚本会自动选择原生或交叉工具链：
+交叉编译器和 QEMU user-mode。
+
+7.4 内核的 Binder 驱动内建了 binderfs，需要 Rust 1.85 或更新版本、匹配的
+`rust-src`、`bindgen` 0.71.1 或更新版本及 libclang。Arch Linux 可安装
+`rust rust-src rust-bindgen clang`；已有 rustup 时用 `rustup component add rust-src`
+补齐源码。构建脚本会先执行 `make rustavailable`。启动后可用
+`grep -w binder /proc/filesystems` 检查支持情况，应用通过 `binder-control`
+创建设备，无需加载 `binder_linux` 模块。
+
+脚本会自动选择原生或交叉工具链：
 
 ```sh
 scripts/checkout-dependencies.sh

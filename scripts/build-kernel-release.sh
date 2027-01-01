@@ -36,6 +36,10 @@ done
 [ -f "$linux_dir/Makefile" ] || { echo "missing Linux tree: $linux_dir" >&2; exit 1; }
 mkdir -p "$kernel_out" "$release_dir"
 
+# Without the Rust toolchain Kconfig silently drops the built-in Binder driver.
+make -C "$linux_dir" O="$kernel_out" ARCH=arm64 \
+	CROSS_COMPILE="$cross_compile" CC="$kernel_cc" HOSTCC="$kernel_hostcc" \
+	rustavailable
 make -C "$linux_dir" O="$kernel_out" ARCH=arm64 \
 	CROSS_COMPILE="$cross_compile" CC="$kernel_cc" HOSTCC="$kernel_hostcc" \
 	caihong_defconfig
@@ -43,9 +47,10 @@ for setting in \
 	CONFIG_DEVTMPFS=y CONFIG_DEVTMPFS_MOUNT=y CONFIG_EFI_PARTITION=y \
 	CONFIG_SCSI=y CONFIG_BLK_DEV_SD=y CONFIG_SCSI_UFSHCD=y \
 	CONFIG_SCSI_UFS_QCOM=y CONFIG_PHY_QCOM_QMP_UFS=y CONFIG_EXT4_FS=y \
-	'CONFIG_INITRAMFS_SOURCE=""'; do
+	'CONFIG_INITRAMFS_SOURCE=""' CONFIG_RUST=y CONFIG_ANDROID_BINDER_IPC_RUST=y \
+	'CONFIG_ANDROID_BINDER_DEVICES=""'; do
 	grep -qx "$setting" "$kernel_out/.config" || {
-		echo "kernel configuration missing direct-root requirement: $setting" >&2
+		echo "kernel configuration missing release requirement: $setting" >&2
 		exit 1
 	}
 done
