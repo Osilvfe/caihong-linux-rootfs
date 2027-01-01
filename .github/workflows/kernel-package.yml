@@ -55,7 +55,7 @@ jobs:
         run: |
           jobs=$(nproc)
           JOBS=$jobs ZSTD_THREADS=$jobs FORCE=1 \
-            KERNEL_CC="ccache gcc" KERNEL_HOSTCC="ccache gcc" \
+            KERNEL_CC="ccache gcc" \
             scripts/build-kernel-release.sh
           scripts/build-linux-caihong-rpm.sh modules-current release
           sudo -E env PATH="$PATH" \
